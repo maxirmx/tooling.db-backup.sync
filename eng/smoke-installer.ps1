@@ -68,8 +68,10 @@ finally {
         if (Get-Service -Name DbBackupRemoteSync -ErrorAction SilentlyContinue) {
             throw 'The Windows service remains after uninstall.'
         }
-        if (Test-Path -LiteralPath "$env:ProgramData\DB Backup Remote Sync") {
-            throw 'The service ProgramData directory remains after uninstall.'
+        $dataDirectory = Join-Path $env:ProgramData 'DB Backup Remote Sync'
+        if (Test-Path -LiteralPath $dataDirectory) {
+            $remaining = @(Get-ChildItem -LiteralPath $dataDirectory -Force | ForEach-Object Name) -join ', '
+            throw "The service ProgramData directory remains after uninstall. Remaining entries: [$remaining]. Log: $uninstallLog"
         }
         if (Test-Path -LiteralPath $startMenuFolder) {
             throw 'The Start menu folder remains after uninstall.'

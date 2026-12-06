@@ -151,7 +151,7 @@
                   ExeCommand="--uninstall-cleanup"
                   Execute="deferred"
                   Impersonate="no"
-                  Return="ignore" />
+                  Return="check" />
     <InstallExecuteSequence>
       <Custom Action="CleanupManagedDestinationAcl"
               After="StopServices"

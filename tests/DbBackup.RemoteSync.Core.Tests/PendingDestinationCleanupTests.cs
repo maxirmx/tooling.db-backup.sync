@@ -96,6 +96,151 @@ public sealed class PendingDestinationCleanupTests : IDisposable
         }
     }
 
+    [TestCase("{")]
+    [TestCase("""{"schemaVersion":999}""")]
+    public async Task UninstallReconcilesPendingPathsWhenSettingsCannotBeParsed(string contents)
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settings = new SettingsStore(paths);
+        var pending = new PendingDestinationCleanupStore(paths, settings);
+        var destination = Path.Combine(_root, "old");
+        var removed = new List<string>();
+        using (settings.TryAcquireWriteLock()!)
+        {
+            await pending.EnqueueAsync(destination);
+            await File.WriteAllTextAsync(paths.SettingsFile, contents);
+
+            var failures = await pending.ReconcileAsync(removed.Add, includeCurrentDestination: true);
+
+            Assert.That(failures, Is.Empty);
+            Assert.That(removed, Is.EqualTo(new[] { destination }));
+            Assert.That(File.Exists(paths.PendingDestinationCleanupFile), Is.False);
+        }
+    }
+
+    [Test]
+    public async Task UninstallPreservesPendingPathsWhenSettingsCannotBeRead()
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settings = new SettingsStore(paths);
+        var pending = new PendingDestinationCleanupStore(paths, settings);
+        var destination = Path.Combine(_root, "old");
+        var removed = new List<string>();
+        using (settings.TryAcquireWriteLock()!)
+        {
+            await settings.SaveAsync(CreateSettings(Path.Combine(_root, "current")));
+            await pending.EnqueueAsync(destination);
+            using var unreadable = File.Open(paths.SettingsFile, FileMode.Open, FileAccess.Read, FileShare.None);
+
+            var failures = await pending.ReconcileAsync(removed.Add, includeCurrentDestination: true);
+
+            Assert.That(failures.Select(failure => failure.Destination), Is.EqualTo(new[] { paths.SettingsFile }));
+            Assert.That(removed, Is.Empty);
+            Assert.That(File.Exists(paths.PendingDestinationCleanupFile), Is.True);
+        }
+    }
+
+    [Test]
+    public async Task UninstallIncludesCurrentDestinationWhenNoJournalExists()
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settings = new SettingsStore(paths);
+        var destination = Path.Combine(_root, "current");
+        await settings.SaveAsync(CreateSettings(destination));
+        var removed = new List<string>();
+        using (settings.TryAcquireWriteLock()!)
+        {
+            var failures = await new PendingDestinationCleanupStore(paths, settings)
+                .ReconcileAsync(removed.Add, includeCurrentDestination: true);
+
+            Assert.That(failures, Is.Empty);
+            Assert.That(removed, Is.EqualTo(new[] { destination }));
+        }
+    }
+
+    [Test]
+    public async Task FailedUninstallKeepsCurrentDestinationUsableUntilRetrySucceeds()
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settings = new SettingsStore(paths);
+        var pending = new PendingDestinationCleanupStore(paths, settings);
+        var current = Path.Combine(_root, "current");
+        var old = Path.Combine(_root, "old");
+        var removed = new List<string>();
+        using (settings.TryAcquireWriteLock()!)
+        {
+            await settings.SaveAsync(CreateSettings(current));
+            await pending.EnqueueAsync(current);
+            await pending.EnqueueAsync(old);
+            var failures = await pending.ReconcileAsync(destination =>
+            {
+                if (destination == old)
+                {
+                    throw new UnauthorizedAccessException("denied");
+                }
+
+                removed.Add(destination);
+            }, includeCurrentDestination: true);
+
+            Assert.That(failures.Select(failure => failure.Destination), Is.EqualTo(new[] { old }));
+            Assert.That(removed, Is.Empty);
+            Assert.That(await pending.ReconcileAsync(removed.Add, includeCurrentDestination: true), Is.Empty);
+            Assert.That(removed, Is.EqualTo(new[] { old, current }));
+        }
+    }
+
+    [Test]
+    public async Task FailedJournalDeletionLeavesTheActiveDestinationUsable()
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settings = new SettingsStore(paths);
+        var pending = new PendingDestinationCleanupStore(paths, settings);
+        var current = Path.Combine(_root, "current");
+        var old = Path.Combine(_root, "old");
+        var removed = new List<string>();
+        using (settings.TryAcquireWriteLock()!)
+        {
+            await settings.SaveAsync(CreateSettings(current));
+            await pending.EnqueueAsync(old);
+            using (File.Open(paths.PendingDestinationCleanupFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                await Assert.ThatAsync(
+                    async () => await pending.ReconcileAsync(removed.Add, includeCurrentDestination: true),
+                    Throws.InstanceOf<IOException>());
+                Assert.That(removed, Is.EqualTo(new[] { old }));
+            }
+
+            Assert.That(await pending.ReconcileAsync(removed.Add, includeCurrentDestination: true), Is.Empty);
+            Assert.That(removed, Is.EqualTo(new[] { old, old, current }));
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task TransientUninstallLockWaitsForOtherWritersAndLeavesNoFile(bool alreadyHeld)
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settings = new SettingsStore(paths);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task<FileStream> acquiring;
+        using (var held = alreadyHeld ? settings.TryAcquireWriteLock() : null)
+        {
+            acquiring = settings.AcquireTransientWriteLockAsync(timeout.Token);
+            if (alreadyHeld)
+            {
+                Assert.That(acquiring.IsCompleted, Is.False);
+            }
+        }
+
+        using (await acquiring)
+        {
+            using var competing = settings.TryAcquireWriteLock();
+            Assert.That(competing, Is.Null);
+        }
+
+        Assert.That(File.Exists(paths.ConfigurationLockFile), Is.False);
+    }
+
     [Test]
     public async Task UncommittedChangeDoesNotRemoveCurrentDestinationRule()
     {

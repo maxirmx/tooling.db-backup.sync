@@ -1,6 +1,8 @@
 // Copyright (C) 2026 Maxim [maxirmx] Samsonov (www.sw.consulting)
 // All rights reserved.
 
+using System.Text.Json;
+
 namespace DbBackup.RemoteSync;
 
 public sealed record DestinationCleanupFailure(string Destination, string Error);
@@ -32,26 +34,37 @@ public sealed class PendingDestinationCleanupStore(ApplicationDataPaths paths, S
         CancellationToken cancellationToken = default)
     {
         var pending = await LoadAsync(cancellationToken).ConfigureAwait(false);
-        if (pending.Count == 0)
+        if (pending.Count == 0 && !includeCurrentDestination)
         {
             return [];
         }
 
-        var settings = await settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
-        var folder = settings?.Destination?.LocalFolder;
-        var current = SettingsStore.NormalizeDestinationPath(folder);
-        if (settings is not null && current is null)
+        string? current = null;
+        try
         {
-            throw new InvalidDataException("Cannot reconcile destination access while the current destination is invalid.");
+            var settings = await settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            current = SettingsStore.NormalizeDestinationPath(settings?.Destination?.LocalFolder);
+            if (!includeCurrentDestination && settings is not null && current is null)
+            {
+                throw new InvalidDataException("Cannot reconcile destination access while the current destination is invalid.");
+            }
+        }
+        catch (Exception exception) when (includeCurrentDestination && exception is JsonException or InvalidDataException)
+        {
+            // Uninstall can still revoke access to the destinations recorded in the journal.
+        }
+        catch (Exception exception) when (includeCurrentDestination && exception is IOException or UnauthorizedAccessException)
+        {
+            // A temporarily unreadable configuration may point to a journaled destination.
+            return [new(paths.SettingsFile, exception.Message)];
         }
 
-        var remaining = new List<string>();
         var failures = new List<DestinationCleanupFailure>();
+        var remaining = new List<string>();
         foreach (var destination in pending)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!includeCurrentDestination &&
-                string.Equals(current, destination, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(current, destination, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -75,6 +88,21 @@ public sealed class PendingDestinationCleanupStore(ApplicationDataPaths paths, S
         {
             await AtomicFile.WriteJsonAsync(paths.PendingDestinationCleanupFile, remaining, cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        // Settings already record the active destination for retry. Revoke its rule only
+        // after successful journal cleanup, as a failure above cancels uninstall.
+        if (includeCurrentDestination && current is not null && failures.Count == 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                removeRule(current);
+            }
+            catch (Exception exception)
+            {
+                failures.Add(new(current, exception.Message));
+            }
         }
 
         return failures;

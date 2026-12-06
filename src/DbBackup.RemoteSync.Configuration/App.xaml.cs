@@ -2,6 +2,7 @@
 // All rights reserved.
 
 using System.Globalization;
+using System.IO;
 using System.Windows;
 
 namespace DbBackup.RemoteSync.Configuration;
@@ -115,27 +116,54 @@ public partial class App : Application
 
     private static int RunUninstallCleanup()
     {
+        var paths = ApplicationDataPaths.Default;
         try
         {
-            var paths = ApplicationDataPaths.Default;
-            var store = new SettingsStore(paths);
-            using var writeLock = store.TryAcquireWriteLock();
-            if (writeLock is null)
+            if (!Directory.Exists(paths.RootDirectory))
             {
-                return 1;
+                return 0;
             }
 
-            var settings = store.LoadAsync().GetAwaiter().GetResult();
+            var store = new SettingsStore(paths);
+            // MSI may already have scheduled its file removals. Do not leave a newly created lock behind.
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var writeLock = store.AcquireTransientWriteLockAsync(timeout.Token).GetAwaiter().GetResult();
+
             var pending = new PendingDestinationCleanupStore(paths, store);
-            pending.EnqueueAsync(settings?.Destination?.LocalFolder).GetAwaiter().GetResult();
             var manager = new ServiceDirectoryAccessManager();
             var failures = pending.ReconcileAsync(manager.RemoveManagedRule, includeCurrentDestination: true)
                 .GetAwaiter().GetResult();
-            return failures.Count == 0 ? 0 : 1;
+            if (failures.Count == 0)
+            {
+                return 0;
+            }
+
+            LogUninstallCleanupFailure(paths, string.Join(Environment.NewLine, failures.Select(
+                failure => $"{failure.Destination}: {failure.Error}")));
         }
-        catch (Exception)
+        catch (OperationCanceledException)
         {
-            return 1;
+            LogUninstallCleanupFailure(paths, "Timed out waiting for the configuration write lock.");
+        }
+        catch (Exception exception)
+        {
+            LogUninstallCleanupFailure(paths, exception.Message);
+        }
+
+        return 1;
+    }
+
+    private static void LogUninstallCleanupFailure(ApplicationDataPaths paths, string error)
+    {
+        try
+        {
+            File.AppendAllText(paths.DiagnosticLogFile, $"{DateTimeOffset.UtcNow:O} Uninstall cleanup failed. {error}{Environment.NewLine}");
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 }

@@ -21,20 +21,27 @@ public static class AtomicFile
 
     public static async Task<T?> ReadJsonAsync<T>(string path, CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(path))
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                4096,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             return default;
         }
 
-        await using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken)
-            .ConfigureAwait(false);
+        await using (stream.ConfigureAwait(false))
+        {
+            return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
     public static async Task WriteJsonAsync<T>(
@@ -114,16 +121,36 @@ public sealed class SettingsStore(ApplicationDataPaths paths)
 {
     private const int SharingViolation = 32;
 
-    public FileStream? TryAcquireWriteLock()
+    public FileStream? TryAcquireWriteLock(bool deleteOnClose = false)
     {
         Directory.CreateDirectory(paths.RootDirectory);
         try
         {
-            return new FileStream(paths.ConfigurationLockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return new FileStream(
+                paths.ConfigurationLockFile,
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                bufferSize: 1,
+                deleteOnClose ? FileOptions.DeleteOnClose : FileOptions.None);
         }
         catch (IOException exception) when ((exception.HResult & 0xFFFF) == SharingViolation)
         {
             return null;
+        }
+    }
+
+    public async Task<FileStream> AcquireTransientWriteLockAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (TryAcquireWriteLock(deleteOnClose: true) is { } writeLock)
+            {
+                return writeLock;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken).ConfigureAwait(false);
         }
     }
 
