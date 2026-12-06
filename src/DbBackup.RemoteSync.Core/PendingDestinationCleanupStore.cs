@@ -39,19 +39,21 @@ public sealed class PendingDestinationCleanupStore(ApplicationDataPaths paths, S
             return [];
         }
 
+        var failures = new List<DestinationCleanupFailure>();
         string? current = null;
         try
         {
             var settings = await settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
             current = SettingsStore.NormalizeDestinationPath(settings?.Destination?.LocalFolder);
-            if (!includeCurrentDestination && settings is not null && current is null)
+            if (current is null && (settings is not null || File.Exists(paths.SettingsFile)))
             {
                 throw new InvalidDataException("Cannot reconcile destination access while the current destination is invalid.");
             }
         }
         catch (Exception exception) when (includeCurrentDestination && exception is JsonException or InvalidDataException)
         {
-            // Uninstall can still revoke access to the destinations recorded in the journal.
+            // Process known destinations, but keep the settings for recovery of the unknown current path.
+            failures.Add(new(paths.SettingsFile, exception.Message));
         }
         catch (Exception exception) when (includeCurrentDestination && exception is IOException or UnauthorizedAccessException)
         {
@@ -59,7 +61,6 @@ public sealed class PendingDestinationCleanupStore(ApplicationDataPaths paths, S
             return [new(paths.SettingsFile, exception.Message)];
         }
 
-        var failures = new List<DestinationCleanupFailure>();
         var remaining = new List<string>();
         foreach (var destination in pending)
         {

@@ -98,7 +98,9 @@ public sealed class PendingDestinationCleanupTests : IDisposable
 
     [TestCase("{")]
     [TestCase("""{"schemaVersion":999}""")]
-    public async Task UninstallReconcilesPendingPathsWhenSettingsCannotBeParsed(string contents)
+    [TestCase("null")]
+    [TestCase("""{"destination":{"localFolder":"relative"}}""")]
+    public async Task UninstallReconcilesPendingPathsButKeepsUnreadableSettings(string contents)
     {
         var paths = new ApplicationDataPaths(_root);
         var settings = new SettingsStore(paths);
@@ -112,9 +114,10 @@ public sealed class PendingDestinationCleanupTests : IDisposable
 
             var failures = await pending.ReconcileAsync(removed.Add, includeCurrentDestination: true);
 
-            Assert.That(failures, Is.Empty);
+            Assert.That(failures.Select(failure => failure.Destination), Is.EqualTo(new[] { paths.SettingsFile }));
             Assert.That(removed, Is.EqualTo(new[] { destination }));
             Assert.That(File.Exists(paths.PendingDestinationCleanupFile), Is.False);
+            Assert.That(await File.ReadAllTextAsync(paths.SettingsFile), Is.EqualTo(contents));
         }
     }
 
