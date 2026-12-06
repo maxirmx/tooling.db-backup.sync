@@ -112,6 +112,21 @@ public static class AtomicFile
 
 public sealed class SettingsStore(ApplicationDataPaths paths)
 {
+    private const int SharingViolation = 32;
+
+    public FileStream? TryAcquireWriteLock()
+    {
+        Directory.CreateDirectory(paths.RootDirectory);
+        try
+        {
+            return new FileStream(paths.ConfigurationLockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException exception) when ((exception.HResult & 0xFFFF) == SharingViolation)
+        {
+            return null;
+        }
+    }
+
     public async Task<RemoteSyncSettings?> LoadAsync(CancellationToken cancellationToken = default)
     {
         var settings = await AtomicFile.ReadJsonAsync<RemoteSyncSettings>(paths.SettingsFile, cancellationToken)
@@ -124,6 +139,37 @@ public sealed class SettingsStore(ApplicationDataPaths paths)
         return settings;
     }
 
+    public async Task<string?> LoadDestinationPathAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var settings = await LoadAsync(cancellationToken).ConfigureAwait(false);
+            return NormalizeDestinationPath(settings?.Destination?.LocalFolder);
+        }
+        catch (JsonException)
+        {
+            // A malformed settings file can be replaced without a known previous destination.
+            return null;
+        }
+    }
+
+    public static string? NormalizeDestinationPath(string? folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
     public Task SaveAsync(RemoteSyncSettings settings, CancellationToken cancellationToken = default)
     {
         var issues = ConfigurationValidator.Validate(settings);
@@ -134,6 +180,8 @@ public sealed class SettingsStore(ApplicationDataPaths paths)
 
         return AtomicFile.WriteJsonAsync(paths.SettingsFile, settings, cancellationToken);
     }
+
+    public void Delete() => File.Delete(paths.SettingsFile);
 }
 
 public sealed class HostTrustStore(ApplicationDataPaths paths)
@@ -153,13 +201,7 @@ public sealed class HostTrustStore(ApplicationDataPaths paths)
     public Task SaveAsync(TrustedHostKey trust, CancellationToken cancellationToken = default) =>
         AtomicFile.WriteJsonAsync(paths.TrustFile, trust, cancellationToken);
 
-    public void Delete()
-    {
-        if (File.Exists(paths.TrustFile))
-        {
-            File.Delete(paths.TrustFile);
-        }
-    }
+    public void Delete() => File.Delete(paths.TrustFile);
 }
 
 public sealed class SchedulerStateStore(ApplicationDataPaths paths)
@@ -178,6 +220,8 @@ public sealed class SchedulerStateStore(ApplicationDataPaths paths)
 
     public Task SaveAsync(SchedulerState state, CancellationToken cancellationToken = default) =>
         AtomicFile.WriteJsonAsync(paths.StateFile, state, cancellationToken);
+
+    public void Delete() => File.Delete(paths.StateFile);
 }
 
 public sealed class DpapiCredentialStore
@@ -195,6 +239,8 @@ public sealed class DpapiCredentialStore
     }
 
     public bool Exists => File.Exists(_paths.CredentialFile);
+
+    public void Delete() => File.Delete(_paths.CredentialFile);
 
     public async Task SaveAsync(string password, CancellationToken cancellationToken = default)
     {
@@ -295,6 +341,31 @@ public sealed class ServiceDirectoryAccessManager
         var security = directoryInfo.GetAccessControl(AccessControlSections.Access);
         security.RemoveAccessRuleSpecific(CreateRule());
         directoryInfo.SetAccessControl(security);
+    }
+
+    public async Task RemoveClearedDestinationRuleAsync(
+        SettingsStore settingsStore,
+        string destination,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var writeLock = settingsStore.TryAcquireWriteLock();
+            if (writeLock is not null)
+            {
+                var currentDestination = await settingsStore.LoadDestinationPathAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (!string.Equals(currentDestination, destination, StringComparison.OrdinalIgnoreCase))
+                {
+                    RemoveManagedRule(destination);
+                }
+
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private FileSystemAccessRule CreateRule() => new(

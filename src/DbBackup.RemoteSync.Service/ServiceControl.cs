@@ -10,4 +10,5 @@ public interface IServiceControl
     ControlResponse RequestReloadAndRunNow();
     ControlResponse RequestRunNow();
     ControlResponse RequestCancel();
+    Task<ControlResponse> RequestClearConfigurationAsync(CancellationToken cancellationToken);
 }

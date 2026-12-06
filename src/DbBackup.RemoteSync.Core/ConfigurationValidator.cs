@@ -45,7 +45,7 @@ public static partial class ConfigurationValidator
 
         ValidateLocalFolder(settings.Destination.LocalFolder, issues);
 
-        if (!TimeOnly.TryParseExact(
+        if (settings.Schedule.Enabled && !TimeOnly.TryParseExact(
                 settings.Schedule.DailyLocalTime,
                 "HH:mm",
                 null,

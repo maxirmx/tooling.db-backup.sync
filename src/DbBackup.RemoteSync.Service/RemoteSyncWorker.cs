@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Maxim [maxirmx] Samsonov (www.sw.consulting)
 // All rights reserved.
 
+using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -22,6 +23,8 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
     private ServiceStatus _status = new() { ConfigurationError = "MissingSettings" };
     private bool _manualPending;
     private bool _firstScheduleEvaluation = true;
+    private long _configurationRevision;
+    private TaskCompletionSource<ControlResponse>? _clearRequest;
     private CancellationTokenSource? _activeRunCancellation;
 
     public RemoteSyncWorker(
@@ -48,7 +51,7 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
     {
         lock (_gate)
         {
-            return Accepted("Status", _status);
+            return Accepted("Status", _status with { RunQueued = _manualPending });
         }
     }
 
@@ -60,6 +63,8 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
             {
                 return Rejected("Busy", "Configuration cannot be reloaded while synchronization is active.");
             }
+
+            _configurationRevision++;
         }
 
         Wake();
@@ -70,12 +75,18 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
     {
         lock (_gate)
         {
+            if (_clearRequest is not null)
+            {
+                return Rejected("Busy", "Configuration is being cleared.");
+            }
+
             if (_status.IsRunning || _manualPending)
             {
                 return Rejected("AlreadyRunning", "A synchronization is already active or queued.");
             }
 
             _manualPending = true;
+            _configurationRevision++;
         }
 
         Wake();
@@ -86,6 +97,11 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
     {
         lock (_gate)
         {
+            if (_clearRequest is not null)
+            {
+                return Rejected("Busy", "Configuration is being cleared.");
+            }
+
             if (_status.IsRunning || _manualPending)
             {
                 return Rejected("AlreadyRunning", "A synchronization is already active or queued.");
@@ -97,6 +113,7 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
             }
 
             _manualPending = true;
+            _configurationRevision++;
         }
 
         Wake();
@@ -123,34 +140,60 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
         }
     }
 
+    public Task<ControlResponse> RequestClearConfigurationAsync(CancellationToken cancellationToken)
+    {
+        Task<ControlResponse> response;
+        lock (_gate)
+        {
+            if (_status.IsRunning || _manualPending)
+            {
+                return Task.FromResult(Rejected("Busy", "Configuration cannot be cleared while synchronization is active or queued."));
+            }
+
+            _clearRequest ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            response = _clearRequest.Task;
+        }
+
+        Wake();
+        return response.WaitAsync(cancellationToken);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         Directory.CreateDirectory(_paths.RootDirectory);
         while (!stoppingToken.IsCancellationRequested)
         {
             var delay = IdlePollInterval;
+            long configurationRevision;
+            lock (_gate)
+            {
+                configurationRevision = _configurationRevision;
+            }
+
             try
             {
+                if (await ClearConfigurationIfRequestedAsync(stoppingToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
                 var context = await LoadConfigurationAsync(stoppingToken).ConfigureAwait(false);
                 if (context is null)
                 {
+                    DropPendingRun(configurationRevision);
                     await WaitAsync(delay, stoppingToken).ConfigureAwait(false);
                     continue;
                 }
 
                 var state = await _stateStore.LoadAsync(stoppingToken).ConfigureAwait(false);
                 var now = _timeProvider.GetUtcNow();
-                var skipDueAtStartup = _firstScheduleEvaluation;
-                _firstScheduleEvaluation = false;
-                var decision = SchedulePlanner.Evaluate(
-                    state,
-                    now,
-                    context.Settings.Schedule.GetTime(),
-                    TimeZoneInfo.Local,
-                    skipDueAtStartup);
-                if (decision.State != state)
+                var decision = context.DailyTime is { } dailyTime
+                    ? SchedulePlanner.Evaluate(state, now, dailyTime, TimeZoneInfo.Local, _firstScheduleEvaluation)
+                    : null;
+                var updatedState = decision?.State ?? new SchedulerState { LastRun = state.LastRun };
+                if (updatedState != state)
                 {
-                    await _stateStore.SaveAsync(decision.State, stoppingToken).ConfigureAwait(false);
+                    await _stateStore.SaveAsync(updatedState, stoppingToken).ConfigureAwait(false);
                 }
 
                 string? runReason = null;
@@ -158,12 +201,29 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
                 CancellationTokenSource? runCancellation = null;
                 lock (_gate)
                 {
+                    if (_clearRequest is not null || configurationRevision != _configurationRevision)
+                    {
+                        continue;
+                    }
+
+                    _firstScheduleEvaluation = context.DailyTime is null;
+                    _status = _status with
+                    {
+                        ConfigurationValid = true,
+                        ConfigurationError = null,
+                        ScheduleEnabled = context.Settings.Schedule.Enabled,
+                        NextAttemptUtc = decision?.NextWakeUtc,
+                        RetryNumber = updatedState.ScheduledStatus == ScheduledSlotStatus.Pending
+                            ? updatedState.AttemptsCompleted
+                            : 0,
+                        LastRun = updatedState.LastRun,
+                    };
                     if (_manualPending)
                     {
                         _manualPending = false;
                         runReason = "manual";
                     }
-                    else if (decision.Action == ScheduledAction.RunNow)
+                    else if (decision?.Action == ScheduledAction.RunNow)
                     {
                         runReason = "scheduled";
                         isScheduled = true;
@@ -198,7 +258,7 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
                     {
                         await ExecuteRunAsync(
                             context,
-                            decision.State,
+                            updatedState,
                             runReason,
                             isScheduled,
                             runCancellation!.Token,
@@ -208,10 +268,22 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
                     {
                         lock (_gate)
                         {
-                            if (ReferenceEquals(_activeRunCancellation, runCancellation))
+                            _activeRunCancellation = null;
+                            _status = _status with
                             {
-                                _activeRunCancellation = null;
-                            }
+                                IsRunning = false,
+                                CancellationRequested = false,
+                                ActiveReason = null,
+                                ActiveFile = null,
+                                ActiveBytesDownloaded = 0,
+                                ActiveTotalBytes = 0,
+                                ActiveFileNumber = 0,
+                                ActiveFileCount = 0,
+                                ActiveCompletedFiles = 0,
+                                ActiveOverallBytesDownloaded = 0,
+                                ActiveOverallTotalBytes = 0,
+                                ActiveProgressUtc = null,
+                            };
                         }
 
                         runCancellation!.Dispose();
@@ -219,15 +291,11 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
                     continue;
                 }
 
-                delay = ClampDelay(decision.NextWakeUtc - now);
-                UpdateStatus(current => current with
+                if (decision is not null)
                 {
-                    NextAttemptUtc = decision.NextWakeUtc,
-                    RetryNumber = decision.State.ScheduledStatus == ScheduledSlotStatus.Pending
-                        ? decision.State.AttemptsCompleted
-                        : 0,
-                    LastRun = decision.State.LastRun,
-                });
+                    delay = ClampDelay(decision.NextWakeUtc - now);
+                }
+
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -236,10 +304,88 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
             catch (Exception exception)
             {
                 SetConfigurationError(Sanitize(exception.Message, null));
+                DropPendingRun(configurationRevision);
                 _logger.LogError(exception, "The service loop failed.");
             }
 
             await WaitAsync(delay, stoppingToken).ConfigureAwait(false);
+        }
+    }
+
+    private void DropPendingRun(long configurationRevision)
+    {
+        lock (_gate)
+        {
+            if (configurationRevision == _configurationRevision)
+            {
+                _manualPending = false;
+            }
+        }
+    }
+
+    private async Task<bool> ClearConfigurationIfRequestedAsync(CancellationToken stoppingToken)
+    {
+        TaskCompletionSource<ControlResponse>? request;
+        lock (_gate)
+        {
+            request = _clearRequest;
+        }
+
+        if (request is null)
+        {
+            return false;
+        }
+
+        ControlResponse response;
+        try
+        {
+            response = await ClearConfigurationAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError(exception, "Could not clear the configuration.");
+            response = Rejected("ClearConfigurationFailed", exception.Message);
+        }
+
+        lock (_gate)
+        {
+            _clearRequest = null;
+        }
+
+        request.SetResult(response);
+        return true;
+    }
+
+    private async Task<ControlResponse> ClearConfigurationAsync(CancellationToken stoppingToken)
+    {
+        using var writeLock = _settingsStore.TryAcquireWriteLock();
+        if (writeLock is null)
+        {
+            return Rejected("ConfigurationEditInProgress", "Another window is changing the configuration.");
+        }
+
+        string? destination = null;
+        try
+        {
+            var settings = await _settingsStore.LoadAsync(stoppingToken).ConfigureAwait(false);
+            destination = settings?.Destination?.LocalFolder;
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        {
+            _logger.LogWarning(exception, "Could not read the previous destination while clearing configuration.");
+        }
+
+        // Remove the credential first to prevent runs after a partial clear.
+        // Keep the settings until last so a retry can recover the destination.
+        _credentialStore.Delete();
+        _trustStore.Delete();
+        _stateStore.Delete();
+        _settingsStore.Delete();
+        _firstScheduleEvaluation = true;
+        lock (_gate)
+        {
+            _status = new() { ConfigurationError = "MissingSettings" };
+            return Accepted("ConfigurationCleared", _status) with { ClearedDestination = destination };
         }
     }
 
@@ -274,12 +420,7 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
                 return null;
             }
 
-            UpdateStatus(current => current with
-            {
-                ConfigurationValid = true,
-                ConfigurationError = null,
-            });
-            return new(settings, trust);
+            return new(settings, trust, settings.Schedule.Enabled ? settings.Schedule.GetTime() : null);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -326,12 +467,9 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
                     ActiveProgressUtc = _timeProvider.GetUtcNow(),
                 })).ConfigureAwait(false);
             var completed = _timeProvider.GetUtcNow();
-            var updated = SchedulePlanner.RecordSuccessfulRun(
-                state,
-                started,
-                context.Settings.Schedule.GetTime(),
-                TimeZoneInfo.Local,
-                isScheduled);
+            var updated = context.DailyTime is { } dailyTime
+                ? SchedulePlanner.RecordSuccessfulRun(state, started, dailyTime, TimeZoneInfo.Local, isScheduled)
+                : state;
             var lastRun = new LastRunState
             {
                 Reason = reason,
@@ -350,18 +488,6 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
             await _stateStore.SaveAsync(updated, cancellationToken).ConfigureAwait(false);
             UpdateStatus(current => current with
             {
-                IsRunning = false,
-                CancellationRequested = false,
-                ActiveReason = null,
-                ActiveFile = null,
-                ActiveBytesDownloaded = 0,
-                ActiveTotalBytes = 0,
-                ActiveFileNumber = 0,
-                ActiveFileCount = 0,
-                ActiveCompletedFiles = 0,
-                ActiveOverallBytesDownloaded = 0,
-                ActiveOverallTotalBytes = 0,
-                ActiveProgressUtc = null,
                 LastRun = lastRun,
                 RetryNumber = 0,
             });
@@ -380,46 +506,16 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            UpdateStatus(current => current with
-            {
-                IsRunning = false,
-                CancellationRequested = false,
-                ActiveReason = null,
-                ActiveFile = null,
-                ActiveBytesDownloaded = 0,
-                ActiveTotalBytes = 0,
-                ActiveFileNumber = 0,
-                ActiveFileCount = 0,
-                ActiveCompletedFiles = 0,
-                ActiveOverallBytesDownloaded = 0,
-                ActiveOverallTotalBytes = 0,
-                ActiveProgressUtc = null,
-            });
             throw;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            var updated = SchedulePlanner.RecordCanceledRun(
-                state,
-                started,
-                context.Settings.Schedule.GetTime(),
-                TimeZoneInfo.Local,
-                isScheduled);
+            var updated = context.DailyTime is { } dailyTime
+                ? SchedulePlanner.RecordCanceledRun(state, started, dailyTime, TimeZoneInfo.Local, isScheduled)
+                : state;
             await _stateStore.SaveAsync(updated, stoppingToken).ConfigureAwait(false);
             UpdateStatus(current => current with
             {
-                IsRunning = false,
-                CancellationRequested = false,
-                ActiveReason = null,
-                ActiveFile = null,
-                ActiveBytesDownloaded = 0,
-                ActiveTotalBytes = 0,
-                ActiveFileNumber = 0,
-                ActiveFileCount = 0,
-                ActiveCompletedFiles = 0,
-                ActiveOverallBytesDownloaded = 0,
-                ActiveOverallTotalBytes = 0,
-                ActiveProgressUtc = null,
                 NextAttemptUtc = updated.NextAttemptUtc,
                 RetryNumber = 0,
             });
@@ -444,18 +540,6 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
             await _stateStore.SaveAsync(updated, cancellationToken).ConfigureAwait(false);
             UpdateStatus(current => current with
             {
-                IsRunning = false,
-                CancellationRequested = false,
-                ActiveReason = null,
-                ActiveFile = null,
-                ActiveBytesDownloaded = 0,
-                ActiveTotalBytes = 0,
-                ActiveFileNumber = 0,
-                ActiveFileCount = 0,
-                ActiveCompletedFiles = 0,
-                ActiveOverallBytesDownloaded = 0,
-                ActiveOverallTotalBytes = 0,
-                ActiveProgressUtc = null,
                 LastRun = lastRun,
                 NextAttemptUtc = updated.NextAttemptUtc,
                 RetryNumber = updated.AttemptsCompleted,
@@ -540,5 +624,5 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
     private static ControlResponse Rejected(string code, string error) =>
         new(ProductConstants.ControlProtocolVersion, false, code, Error: error);
 
-    private sealed record ConfigurationContext(RemoteSyncSettings Settings, TrustedHostKey Trust);
+    private sealed record ConfigurationContext(RemoteSyncSettings Settings, TrustedHostKey Trust, TimeOnly? DailyTime);
 }
