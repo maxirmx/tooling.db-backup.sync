@@ -45,9 +45,11 @@ function Invoke-Uninstall([string] $LogPath) {
 }
 
 try {
+    Write-Host "Installing MSI for smoke test. Verify ACL rollback: $VerifyAclRollback."
     $install = Start-Process msiexec.exe `
         -ArgumentList @('/i', "`"$resolvedMsi`"", '/qn', '/norestart', '/l*v', "`"$installLog`"") `
         -Wait -PassThru
+    Write-Host "MSI installation exited with code $($install.ExitCode)."
     if ($install.ExitCode -notin @(0, 3010)) {
         throw "MSI installation failed with exit code $($install.ExitCode). Log: $installLog"
     }
@@ -105,14 +107,19 @@ try {
         $journalHash = (Get-FileHash -LiteralPath $journal).Hash
         $configured = $true
 
-        # Permit reading the journal, but prevent its deletion until the failed uninstall rolls back.
+        # Prevent journal deletion without giving Windows Installer an open handle to shut down.
         $rollbackLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-rollback.log'
-        $heldJournal = [IO.File]::Open($journal, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $attributes = [IO.File]::GetAttributes($journal)
+        [IO.File]::SetAttributes($journal, $attributes -bor [IO.FileAttributes]::ReadOnly)
         try {
+            Write-Host 'Attempting uninstall with a read-only cleanup journal.'
             $attempt = Invoke-Uninstall $rollbackLog
+            Write-Host "The induced uninstall failure exited with code $attempt."
         }
         finally {
-            $heldJournal.Dispose()
+            if (Test-Path -LiteralPath $journal -PathType Leaf) {
+                [IO.File]::SetAttributes($journal, $attributes)
+            }
         }
         if ($attempt -in @(0, 3010)) {
             $installed = $false
@@ -133,7 +140,9 @@ try {
 }
 finally {
     if ($installed) {
+        Write-Host 'Uninstalling MSI and checking cleanup.'
         $exitCode = Invoke-Uninstall $uninstallLog
+        Write-Host "MSI uninstall exited with code $exitCode."
         if ($exitCode -notin @(0, 3010)) {
             throw "MSI uninstall failed with exit code $exitCode. Log: $uninstallLog"
         }

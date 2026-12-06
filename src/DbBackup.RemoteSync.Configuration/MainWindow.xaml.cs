@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     private ServiceStatus? _serviceStatus;
     private bool _initializing = true;
     private bool _busy;
+    private bool _stopRequestPending;
     private bool _cleanupRunning;
     private string? _cleanupError;
 
@@ -343,7 +344,14 @@ public partial class MainWindow : Window
 
     private async void Stop_Click(object sender, RoutedEventArgs eventArgs)
     {
-        await RunUiOperationAsync(async () =>
+        if (_stopRequestPending)
+        {
+            return;
+        }
+
+        _stopRequestPending = true;
+        UpdateActionButtons();
+        try
         {
             var response = await _controlClient.SendAsync(ControlCommand.CancelRun, TimeSpan.FromSeconds(3));
             if (!response.Accepted)
@@ -353,7 +361,16 @@ public partial class MainWindow : Window
 
             MessageBox.Show(this, L("StopQueued"), ProductConstants.ProductName, MessageBoxButton.OK, MessageBoxImage.Information);
             await RefreshStatusAsync();
-        });
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+        finally
+        {
+            _stopRequestPending = false;
+            UpdateActionButtons();
+        }
     }
 
     private void OpenLogs_Click(object sender, RoutedEventArgs eventArgs)
@@ -644,7 +661,7 @@ public partial class MainWindow : Window
         var idle = _serviceStatus is { IsRunning: false, RunQueued: false };
         ClearButton.IsEnabled = !_busy && idle;
         RunButton.IsEnabled = !_busy && idle && _serviceStatus?.ConfigurationValid == true;
-        StopButton.IsEnabled = !_busy && _serviceStatus is { IsRunning: true, CancellationRequested: false };
+        StopButton.IsEnabled = !_stopRequestPending && _serviceStatus is { IsRunning: true, CancellationRequested: false };
     }
 
     private void ShowError(Exception exception) =>

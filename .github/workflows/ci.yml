@@ -34,6 +34,11 @@ jobs:
           $msi = Get-ChildItem ./artifacts/package -Recurse -Filter '*-en-US.msi' | Select-Object -First 1
           if ($null -eq $msi) { throw 'English MSI was not produced.' }
           ./eng/smoke-installer.ps1 -MsiPath $msi.FullName
+      - name: Smoke-test configured MSI uninstall rollback
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem ./artifacts/package -Recurse -Filter '*-en-US.msi' | Select-Object -First 1
+          if ($null -eq $msi) { throw 'English MSI was not produced.' }
           ./eng/smoke-installer.ps1 -MsiPath $msi.FullName -VerifyAclRollback
 
       - uses: actions/upload-artifact@v7
