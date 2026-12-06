@@ -304,9 +304,9 @@ public partial class MainWindow : Window
 
         var oldFolder = await _settingsStore.LoadDestinationPathAsync();
         var pendingCleanup = new PendingDestinationCleanupStore(_paths, _settingsStore);
-        await pendingCleanup.EnqueueAsync(settings.Destination.LocalFolder);
         var accessManager = new ServiceDirectoryAccessManager();
-        accessManager.GrantModify(settings.Destination.LocalFolder);
+        await accessManager.GrantModifyAsync(settings.Destination.LocalFolder,
+            () => pendingCleanup.EnqueueAsync(settings.Destination.LocalFolder));
         if (!string.IsNullOrEmpty(password))
         {
             await _credentialStore.SaveAsync(password);

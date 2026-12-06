@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 
 namespace DbBackup.RemoteSync;
 
@@ -358,35 +359,34 @@ public sealed class ServiceDirectoryAccessManager
                 .Translate(typeof(SecurityIdentifier));
     }
 
-    public void GrantModify(string directory)
+    public void GrantModify(string directory) => GrantModifyAsync(directory).GetAwaiter().GetResult();
+
+    public async Task GrantModifyAsync(string directory, Func<Task>? beforeGrant = null)
     {
-        Directory.CreateDirectory(directory);
-        var directoryInfo = new DirectoryInfo(directory);
-        var security = directoryInfo.GetAccessControl(AccessControlSections.Access);
+        using var handle = DestinationDirectoryHandle.Open(directory, create: true)!;
+        if (beforeGrant is not null)
+        {
+            await beforeGrant().ConfigureAwait(false);
+        }
+
+        var security = new DestinationAccessSecurity(handle);
         var rule = CreateRule();
         security.RemoveAccessRuleSpecific(rule);
         security.AddAccessRule(rule);
-        directoryInfo.SetAccessControl(security);
+        security.Save();
     }
 
     public void RemoveManagedRule(string directory)
     {
-        var directoryInfo = new DirectoryInfo(directory);
-        DirectorySecurity security;
-        try
-        {
-            security = directoryInfo.GetAccessControl(AccessControlSections.Access);
-        }
-        catch (DirectoryNotFoundException)
+        using var handle = DestinationDirectoryHandle.Open(directory, create: false);
+        if (handle is null)
         {
             return;
         }
-        catch (FileNotFoundException)
-        {
-            return;
-        }
+
+        var security = new DestinationAccessSecurity(handle);
         security.RemoveAccessRuleSpecific(CreateRule());
-        directoryInfo.SetAccessControl(security);
+        security.Save();
     }
 
     public async Task RemoveClearedDestinationRuleAsync(
@@ -414,10 +414,23 @@ public sealed class ServiceDirectoryAccessManager
         }
     }
 
-    private FileSystemAccessRule CreateRule() => new(
+    private AccessRule<FileSystemRights> CreateRule() => new(
         _serviceSid,
         FileSystemRights.Modify | FileSystemRights.Synchronize,
         InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
         PropagationFlags.None,
         AccessControlType.Allow);
+
+    private sealed class DestinationAccessSecurity : ObjectSecurity<FileSystemRights>
+    {
+        private readonly SafeFileHandle _directory;
+
+        public DestinationAccessSecurity(SafeFileHandle directory)
+            : base(true, ResourceType.FileObject, directory, AccessControlSections.Access)
+        {
+            _directory = directory;
+        }
+
+        public void Save() => Persist(_directory);
+    }
 }

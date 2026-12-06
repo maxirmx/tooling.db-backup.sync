@@ -9,7 +9,9 @@ param(
     [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
     [string] $MsiPath,
 
-    [switch] $VerifyAclRollback
+    [switch] $VerifyAclRollback,
+
+    [string] $LogDirectory = [IO.Path]::GetTempPath()
 )
 
 Set-StrictMode -Version Latest
@@ -31,27 +33,41 @@ if ((Get-Service -Name 'DbBackupRemoteSync' -ErrorAction SilentlyContinue) -or
     throw 'The smoke test requires a clean machine without DB Backup Remote Sync or its data.'
 }
 
-$installLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-install.log'
-$uninstallLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-uninstall.log'
+$logRoot = [IO.Path]::GetFullPath($LogDirectory)
+[void] [IO.Directory]::CreateDirectory($logRoot)
+$scenario = if ($VerifyAclRollback) { 'configured' } else { 'unconfigured' }
+$installLog = Join-Path $logRoot "$scenario-install.log"
+$uninstallLog = Join-Path $logRoot "$scenario-uninstall.log"
 $installed = $false
 $destination = $null
 $configured = $false
 
-function Invoke-Uninstall([string] $LogPath) {
+function Invoke-Msi([string] $Operation, [string] $LogPath) {
     $process = Start-Process msiexec.exe `
-        -ArgumentList @('/x', ('"{0}"' -f $resolvedMsi), '/qn', '/norestart', '/l*v', ('"{0}"' -f $LogPath)) `
-        -WindowStyle Hidden -Wait -PassThru
-    return $process.ExitCode
+        -ArgumentList @($Operation, ('"{0}"' -f $resolvedMsi), '/qn', '/norestart', '/l*v!', ('"{0}"' -f $LogPath)) `
+        -WindowStyle Hidden -PassThru
+    try {
+        # The client exit code is the MSI result. Installer descendants may outlive it.
+        if (-not $process.WaitForExit(120000)) {
+            if (Test-Path -LiteralPath $LogPath -PathType Leaf) {
+                Get-Content -LiteralPath $LogPath -Tail 35 -ErrorAction Continue | Out-Host
+            }
+            throw [TimeoutException]::new("MSI $Operation did not finish within two minutes. Log: $LogPath")
+        }
+
+        return $process.ExitCode
+    }
+    finally {
+        $process.Dispose()
+    }
 }
 
 try {
     Write-Host "Installing MSI for smoke test. Verify ACL rollback: $VerifyAclRollback."
-    $install = Start-Process msiexec.exe `
-        -ArgumentList @('/i', "`"$resolvedMsi`"", '/qn', '/norestart', '/l*v', "`"$installLog`"") `
-        -Wait -PassThru
-    Write-Host "MSI installation exited with code $($install.ExitCode)."
-    if ($install.ExitCode -notin @(0, 3010)) {
-        throw "MSI installation failed with exit code $($install.ExitCode). Log: $installLog"
+    $installExitCode = Invoke-Msi '/i' $installLog
+    Write-Host "MSI installation exited with code $installExitCode."
+    if ($installExitCode -notin @(0, 3010)) {
+        throw "MSI installation failed with exit code $installExitCode. Log: $installLog"
     }
     $installed = $true
 
@@ -108,12 +124,12 @@ try {
         $configured = $true
 
         # Prevent journal deletion without giving Windows Installer an open handle to shut down.
-        $rollbackLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-rollback.log'
+        $rollbackLog = Join-Path $logRoot 'configured-rollback.log'
         $attributes = [IO.File]::GetAttributes($journal)
         [IO.File]::SetAttributes($journal, $attributes -bor [IO.FileAttributes]::ReadOnly)
         try {
             Write-Host 'Attempting uninstall with a read-only cleanup journal.'
-            $attempt = Invoke-Uninstall $rollbackLog
+            $attempt = Invoke-Msi '/x' $rollbackLog
             Write-Host "The induced uninstall failure exited with code $attempt."
         }
         finally {
@@ -138,10 +154,15 @@ try {
         }
     }
 }
+catch [TimeoutException] {
+    # Windows Installer may still own the transaction, so do not start a second one.
+    $installed = $false
+    throw
+}
 finally {
     if ($installed) {
         Write-Host 'Uninstalling MSI and checking cleanup.'
-        $exitCode = Invoke-Uninstall $uninstallLog
+        $exitCode = Invoke-Msi '/x' $uninstallLog
         Write-Host "MSI uninstall exited with code $exitCode."
         if ($exitCode -notin @(0, 3010)) {
             throw "MSI uninstall failed with exit code $exitCode. Log: $uninstallLog"

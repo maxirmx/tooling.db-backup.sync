@@ -114,7 +114,8 @@
       <GroupBox Grid.Row="3" Header="{DynamicResource StatusGroup}" Padding="12">
         <StackPanel>
           <TextBlock x:Name="ServiceStatusText" Text="{DynamicResource ServiceUnavailable}" TextWrapping="Wrap" MinHeight="72" />
-          <TextBlock x:Name="CleanupStatusText" TextWrapping="Wrap" Foreground="DarkOrange"
+          <TextBlock x:Name="CleanupStatusText" TextWrapping="Wrap" FontWeight="SemiBold"
+                     Foreground="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"
                      Margin="0,8,0,0" Visibility="Collapsed" />
           <ProgressBar x:Name="DownloadProgressBar" Minimum="0" Maximum="100" Height="16" Margin="0,8,0,0" Visibility="Collapsed" />
           <Separator Margin="0,10" />
