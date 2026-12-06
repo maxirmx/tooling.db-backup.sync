@@ -20,6 +20,7 @@ if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Adm
 }
 
 $resolvedMsi = (Resolve-Path -LiteralPath $MsiPath).Path
+$startMenuFolder = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) 'DB Backup Remote Sync'
 $installLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-install.log'
 $uninstallLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-uninstall.log'
 $installed = $false
@@ -48,6 +49,13 @@ try {
     if (-not (Test-Path -LiteralPath "$env:ProgramFiles\DB Backup Remote Sync\DbBackup.RemoteSync.Configuration.exe")) {
         throw 'The configuration executable was not installed.'
     }
+
+    $startMenuShortcuts = @(Get-ChildItem -LiteralPath $startMenuFolder -Filter '*.lnk' -File)
+    if ($startMenuShortcuts.Count -ne 2 -or
+        $startMenuShortcuts.Name -notcontains 'Configuration.lnk' -or
+        $startMenuShortcuts.Name -notcontains 'Uninstall.lnk') {
+        throw 'The Start menu folder must contain Configuration and Uninstall shortcuts.'
+    }
 }
 finally {
     if ($installed) {
@@ -62,6 +70,9 @@ finally {
         }
         if (Test-Path -LiteralPath "$env:ProgramData\DB Backup Remote Sync") {
             throw 'The service ProgramData directory remains after uninstall.'
+        }
+        if (Test-Path -LiteralPath $startMenuFolder) {
+            throw 'The Start menu folder remains after uninstall.'
         }
     }
 }

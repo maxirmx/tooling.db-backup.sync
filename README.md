@@ -22,7 +22,7 @@ Supported systems are Windows 10 22H2, Windows 11, and Windows Server 2019 or ne
 ## Installation and configuration
 
 1. Install the `en-US` or `ru-RU` MSI as an administrator. The unsigned package may produce a Windows SmartScreen warning; verify its published SHA-256 checksum before continuing.
-2. Open **Configure DB Backup Remote Sync** from the Start menu and approve the UAC prompt.
+2. Open **DB Backup Remote Sync → Configuration** from the Start menu and approve the UAC prompt.
 3. Enter the remote host, SSH port, username, password, absolute remote folder, and local destination. Select **Include subfolders** next to **Remote folder** if needed. Keep **Manual only** or select **Daily** and enter a local time.
 4. Select **Test configuration**. Check the displayed SHA-256 host-key fingerprint against a trusted source before accepting it. The key is stored only after authentication and remote-folder listing succeed.
 5. Select **Save configuration**. The utility creates the destination, grants the service identity access, protects the password, and reloads the running service. Select **Run now** when you want to start the first synchronization.
@@ -60,7 +60,7 @@ While the service is running and idle, select **Clear configuration…** to remo
 - The destination must be a local directory with Windows ACL support. UNC paths and drive roots are rejected.
 - Logs can contain host names, usernames, paths, and SSH diagnostic text, but the application sanitizes the configured password.
 
-Operational data is stored in `C:\ProgramData\DB Backup Remote Sync`. A major upgrade preserves it. Full MSI uninstall permanently removes the configuration, encrypted credential, host trust, scheduler state, and the service-managed destination ACL. Downloaded files remain untouched.
+Operational data is stored in `C:\ProgramData\DB Backup Remote Sync`. A major upgrade preserves it. To uninstall, select **DB Backup Remote Sync → Uninstall** from the Start menu. Uninstalling removes the configuration, encrypted credential, host trust, scheduler state, and the service-managed destination ACL. Downloaded files remain intact.
 
 ## Status and troubleshooting
 
@@ -117,7 +117,7 @@ Tags in `vMAJOR.MINOR.PATCH` form build and publish the unsigned localized MSIs 
 ## Установка и настройка
 
 1. Установите пакет MSI `ru-RU` или `en-US` от имени администратора. Пакет не подписан, поэтому Windows SmartScreen может вывести предупреждение; перед запуском проверьте опубликованную контрольную сумму SHA-256.
-2. Откройте **Настройка DB Backup Remote Sync** в меню «Пуск» и подтвердите запрос UAC.
+2. Откройте **DB Backup Remote Sync → Configuration** в меню «Пуск» и подтвердите запрос UAC.
 3. Укажите сервер, порт SSH, имя пользователя, пароль, абсолютный удалённый каталог и локальный каталог. При необходимости установите флажок **Включать вложенные каталоги** рядом с полем удалённого каталога. Оставьте режим **Только вручную** или выберите **Ежедневно** и задайте местное время.
 4. Нажмите **Проверить конфигурацию**. До подтверждения сверьте показанный отпечаток ключа сервера SHA-256 с доверенным источником. Ключ сохраняется только после успешной аутентификации и чтения удалённого каталога.
 5. Нажмите **Сохранить конфигурацию**. Утилита создаст каталог назначения, предоставит доступ учётной записи службы, защитит пароль и перезагрузит конфигурацию работающей службы. Для первой синхронизации нажмите **Запустить сейчас**.
@@ -155,7 +155,7 @@ Tags in `vMAJOR.MINOR.PATCH` form build and publish the unsigned localized MSIs 
 - Каталог назначения должен быть локальным и поддерживать ACL Windows. Пути UNC и корни дисков запрещены.
 - Журнал может содержать серверы, пользователей, пути и диагностику SSH, но настроенный пароль удаляется из сообщений.
 
-Рабочие данные находятся в `C:\ProgramData\DB Backup Remote Sync`. Обновление версии сохраняет их. Полное удаление MSI безвозвратно удаляет конфигурацию, зашифрованный пароль, доверенный ключ, состояние расписания и созданное программой правило ACL каталога назначения. Загруженные файлы не удаляются.
+Рабочие данные находятся в `C:\ProgramData\DB Backup Remote Sync`. Обновление версии сохраняет их. Чтобы удалить приложение, выберите **DB Backup Remote Sync → Uninstall** в меню «Пуск». При удалении будут очищены конфигурация, зашифрованный пароль, доверенный ключ, состояние расписания и созданное программой правило ACL каталога назначения. Загруженные файлы сохранятся.
 
 ## Состояние и диагностика
 
