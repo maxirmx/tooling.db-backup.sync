@@ -38,6 +38,7 @@
   <sys:String x:Key="ClearConfigurationConfirm">Clear configuration</sys:String>
   <sys:String x:Key="Cancel">Cancel</sys:String>
   <sys:String x:Key="ClearedAccessCleanupFailed">Configuration was cleared, but the service’s access rule could not be removed from {0}. {1}</sys:String>
+  <sys:String x:Key="PendingAccessCleanupFailed">Some old service access rules could not be removed and will be retried: {0}</sys:String>
   <sys:String x:Key="StatusGroup">Service status</sys:String>
   <sys:String x:Key="Refresh">Refresh</sys:String>
   <sys:String x:Key="RunNow">Run now</sys:String>

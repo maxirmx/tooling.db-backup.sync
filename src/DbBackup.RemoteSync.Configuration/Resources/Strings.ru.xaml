@@ -38,6 +38,7 @@
   <sys:String x:Key="ClearConfigurationConfirm">Очистить конфигурацию</sys:String>
   <sys:String x:Key="Cancel">Отмена</sys:String>
   <sys:String x:Key="ClearedAccessCleanupFailed">Конфигурация очищена, но не удалось удалить правило доступа службы к папке {0}. {1}</sys:String>
+  <sys:String x:Key="PendingAccessCleanupFailed">Некоторые старые правила доступа службы не удалось удалить; попытка будет повторена: {0}</sys:String>
   <sys:String x:Key="StatusGroup">Состояние службы</sys:String>
   <sys:String x:Key="Refresh">Обновить</sys:String>
   <sys:String x:Key="RunNow">Запустить сейчас</sys:String>

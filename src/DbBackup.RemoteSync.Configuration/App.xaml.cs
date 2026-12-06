@@ -117,16 +117,21 @@ public partial class App : Application
     {
         try
         {
-            var settings = new SettingsStore(ApplicationDataPaths.Default)
-                .LoadAsync()
-                .GetAwaiter()
-                .GetResult();
-            if (settings is not null)
+            var paths = ApplicationDataPaths.Default;
+            var store = new SettingsStore(paths);
+            using var writeLock = store.TryAcquireWriteLock();
+            if (writeLock is null)
             {
-                new ServiceDirectoryAccessManager().RemoveManagedRule(settings.Destination.LocalFolder);
+                return 1;
             }
 
-            return 0;
+            var settings = store.LoadAsync().GetAwaiter().GetResult();
+            var pending = new PendingDestinationCleanupStore(paths, store);
+            pending.EnqueueAsync(settings?.Destination?.LocalFolder).GetAwaiter().GetResult();
+            var manager = new ServiceDirectoryAccessManager();
+            var failures = pending.ReconcileAsync(manager.RemoveManagedRule, includeCurrentDestination: true)
+                .GetAwaiter().GetResult();
+            return failures.Count == 0 ? 0 : 1;
         }
         catch (Exception)
         {

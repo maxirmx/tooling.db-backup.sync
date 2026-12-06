@@ -332,13 +332,20 @@ public sealed class ServiceDirectoryAccessManager
 
     public void RemoveManagedRule(string directory)
     {
-        if (!Directory.Exists(directory))
+        var directoryInfo = new DirectoryInfo(directory);
+        DirectorySecurity security;
+        try
+        {
+            security = directoryInfo.GetAccessControl(AccessControlSections.Access);
+        }
+        catch (DirectoryNotFoundException)
         {
             return;
         }
-
-        var directoryInfo = new DirectoryInfo(directory);
-        var security = directoryInfo.GetAccessControl(AccessControlSections.Access);
+        catch (FileNotFoundException)
+        {
+            return;
+        }
         security.RemoveAccessRuleSpecific(CreateRule());
         directoryInfo.SetAccessControl(security);
     }

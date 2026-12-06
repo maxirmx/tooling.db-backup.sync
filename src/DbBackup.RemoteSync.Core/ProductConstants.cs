@@ -29,6 +29,7 @@ public sealed class ApplicationDataPaths
     public string RootDirectory { get; }
     public string SettingsFile => Path.Combine(RootDirectory, "settings.json");
     public string ConfigurationLockFile => Path.Combine(RootDirectory, ".configuration-write.lock");
+    public string PendingDestinationCleanupFile => Path.Combine(RootDirectory, "pending-destination-cleanup.json");
     public string CredentialFile => Path.Combine(RootDirectory, "credential.dat");
     public string TrustFile => Path.Combine(RootDirectory, "trusted-host-key.json");
     public string StateFile => Path.Combine(RootDirectory, "state.json");

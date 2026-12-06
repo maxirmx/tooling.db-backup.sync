@@ -165,6 +165,61 @@ public sealed class RemoteSyncWorkerTests : IDisposable
         }
     }
 
+    [Test]
+    public async Task ClearRejectsInvalidJournalAndCanRetry()
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settingsStore = new SettingsStore(paths);
+        var settings = CreateSettings() with { Schedule = new() { Enabled = false } };
+        await settingsStore.SaveAsync(settings);
+        using var worker = CreateWorker(
+            paths, settingsStore, new HostTrustStore(paths), new SchedulerStateStore(paths),
+            CreateCredentialStore(paths), new FakeRemoteClient());
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await File.WriteAllTextAsync(paths.PendingDestinationCleanupFile, "[\"relative\"]");
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var rejected = await worker.RequestClearConfigurationAsync(timeout.Token);
+            Assert.That(rejected.Code, Is.EqualTo("ClearConfigurationFailed"));
+            Assert.That(File.Exists(paths.SettingsFile), Is.True);
+
+            File.Delete(paths.PendingDestinationCleanupFile);
+
+            var retry = await worker.RequestClearConfigurationAsync(timeout.Token);
+            Assert.That(retry.Accepted, Is.True, retry.Error);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestCase("{")]
+    [TestCase("{\"schemaVersion\":999}")]
+    public async Task ClearStillSucceedsWhenSettingsCannotBeRead(string invalidSettings)
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settingsStore = new SettingsStore(paths);
+        await File.WriteAllTextAsync(paths.SettingsFile, invalidSettings);
+        using var worker = CreateWorker(
+            paths, settingsStore, new HostTrustStore(paths), new SchedulerStateStore(paths),
+            CreateCredentialStore(paths), new FakeRemoteClient());
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await worker.RequestClearConfigurationAsync(timeout.Token);
+            Assert.That(response.Accepted, Is.True, response.Error);
+            Assert.That(File.Exists(paths.SettingsFile), Is.False);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
     [TestCase(true)]
     [TestCase(false)]
     public async Task ManualOnlyIgnoresPendingScheduleAndRunsOnRequest(bool succeeds)
@@ -425,6 +480,85 @@ public sealed class RemoteSyncWorkerTests : IDisposable
         finally
         {
             resume.TrySetResult();
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    public async Task SupersededEvaluationDoesNotPersistSchedulerState(bool initiallyScheduled, bool runAfterReload)
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settingsStore = new SettingsStore(paths);
+        var trustStore = new HostTrustStore(paths);
+        var stateStore = new SchedulerStateStore(paths);
+        var credentialStore = CreateCredentialStore(paths);
+        var settings = CreateSettings() with
+        {
+            Schedule = new() { Enabled = initiallyScheduled, DailyLocalTime = "02:00" },
+        };
+        await settingsStore.SaveAsync(settings);
+        await trustStore.SaveAsync(CreateTrust());
+        await credentialStore.SaveAsync("secret");
+        var staleEvaluation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeStale = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var freshEvaluation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeFresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var step = 0;
+        var clock = new CallbackTimeProvider(() =>
+        {
+            if (Interlocked.CompareExchange(ref step, 2, 1) == 1)
+            {
+                staleEvaluation.TrySetResult();
+                resumeStale.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+                return CreateDueTime();
+            }
+
+            if (Interlocked.CompareExchange(ref step, 3, 2) == 2)
+            {
+                freshEvaluation.TrySetResult();
+                resumeFresh.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+                return CreateDueTime();
+            }
+
+            return CreateDueTime().AddHours(-11);
+        });
+        using var worker = CreateWorker(
+            paths, settingsStore, trustStore, stateStore, credentialStore, new FakeRemoteClient(), clock);
+
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitUntilAsync(() => worker.GetStatus().Status?.ConfigurationValid == true);
+            var originalState = new SchedulerState
+            {
+                ScheduledDate = DateOnly.FromDateTime(CreateDueTime().LocalDateTime).AddDays(-1),
+                ScheduledStatus = ScheduledSlotStatus.Pending,
+                AttemptsCompleted = 1,
+                NextAttemptUtc = CreateDueTime().AddDays(-1),
+            };
+            await stateStore.SaveAsync(originalState);
+            Volatile.Write(ref step, 1);
+            Assert.That(worker.RequestReload().Accepted, Is.True);
+            await staleEvaluation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            await settingsStore.SaveAsync(settings with
+            {
+                Schedule = settings.Schedule with { Enabled = !initiallyScheduled },
+            });
+            var response = runAfterReload ? worker.RequestReloadAndRunNow() : worker.RequestReload();
+            Assert.That(response.Accepted, Is.True);
+            resumeStale.SetResult();
+            await freshEvaluation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That(await stateStore.LoadAsync(), Is.EqualTo(originalState));
+        }
+        finally
+        {
+            resumeStale.TrySetResult();
+            resumeFresh.TrySetResult();
             await worker.StopAsync(CancellationToken.None);
         }
     }

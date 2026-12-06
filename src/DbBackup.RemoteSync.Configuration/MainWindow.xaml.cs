@@ -25,6 +25,8 @@ public partial class MainWindow : Window
     private ServiceStatus? _serviceStatus;
     private bool _initializing = true;
     private bool _busy;
+    private bool _cleanupRunning;
+    private string? _cleanupError;
 
     public MainWindow(string culture)
     {
@@ -212,24 +214,11 @@ public partial class MainWindow : Window
         _pendingTrust = null;
         PopulateSettingsFields(null);
 
-        var destination = SettingsStore.NormalizeDestinationPath(response.ClearedDestination);
-        if (destination is not null)
+        var cleanupError = await ReconcileDestinationCleanupAsync();
+        if (cleanupError is not null)
         {
-            try
-            {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await new ServiceDirectoryAccessManager().RemoveClearedDestinationRuleAsync(
-                    _settingsStore, destination, timeout.Token);
-            }
-            catch (Exception exception)
-            {
-                MessageBox.Show(
-                    this,
-                    Format("ClearedAccessCleanupFailed", destination, exception.Message),
-                    ProductConstants.ProductName,
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-            }
+            MessageBox.Show(this, Format("PendingAccessCleanupFailed", cleanupError),
+                ProductConstants.ProductName, MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
         await RefreshTrustAsync();
@@ -264,9 +253,10 @@ public partial class MainWindow : Window
             serviceNotificationError = exception.Message;
         }
 
+        var cleanupError = await ReconcileDestinationCleanupAsync();
         _pendingTrust = null;
         PasswordInput.Clear();
-        if (serviceNotificationError is null)
+        if (serviceNotificationError is null && cleanupError is null)
         {
             MessageBox.Show(
                 this,
@@ -277,9 +267,17 @@ public partial class MainWindow : Window
         }
         else
         {
+            var message = serviceNotificationError is null
+                ? L("Saved")
+                : Format("SavedServiceNotificationFailed", serviceNotificationError);
+            if (cleanupError is not null)
+            {
+                message += Environment.NewLine + Format("PendingAccessCleanupFailed", cleanupError);
+            }
+
             MessageBox.Show(
                 this,
-                Format("SavedServiceNotificationFailed", serviceNotificationError),
+                message,
                 ProductConstants.ProductName,
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -304,6 +302,8 @@ public partial class MainWindow : Window
         }
 
         var oldFolder = await _settingsStore.LoadDestinationPathAsync();
+        var pendingCleanup = new PendingDestinationCleanupStore(_paths, _settingsStore);
+        await pendingCleanup.EnqueueAsync(settings.Destination.LocalFolder);
         var accessManager = new ServiceDirectoryAccessManager();
         accessManager.GrantModify(settings.Destination.LocalFolder);
         if (!string.IsNullOrEmpty(password))
@@ -312,15 +312,16 @@ public partial class MainWindow : Window
         }
 
         await _trustStore.SaveAsync(trust);
-        await _settingsStore.SaveAsync(settings);
         if (oldFolder is not null &&
             !string.Equals(
                 oldFolder,
                 SettingsStore.NormalizeDestinationPath(settings.Destination.LocalFolder),
                 StringComparison.OrdinalIgnoreCase))
         {
-            accessManager.RemoveManagedRule(oldFolder);
+            await pendingCleanup.EnqueueAsync(oldFolder);
         }
+
+        await _settingsStore.SaveAsync(settings);
     }
 
     private async void Refresh_Click(object sender, RoutedEventArgs eventArgs) => await RefreshStatusAsync();
@@ -389,9 +390,58 @@ public partial class MainWindow : Window
 
         _culture = string.Equals(item.Tag as string, "ru", StringComparison.Ordinal) ? "ru" : "en";
         Localization.Apply(Application.Current, _culture);
+        UpdateCleanupStatus();
     }
 
     private async void StatusTimer_Tick(object? sender, EventArgs eventArgs) => await RefreshStatusAsync();
+
+    private async Task<string?> ReconcileDestinationCleanupAsync()
+    {
+        if (_cleanupRunning)
+        {
+            return _cleanupError;
+        }
+
+        if (!File.Exists(_paths.PendingDestinationCleanupFile))
+        {
+            _cleanupError = null;
+            UpdateCleanupStatus();
+            return null;
+        }
+
+        _cleanupRunning = true;
+        try
+        {
+            using var writeLock = _settingsStore.TryAcquireWriteLock();
+            if (writeLock is null)
+            {
+                return _cleanupError;
+            }
+
+            var manager = new ServiceDirectoryAccessManager();
+            var failures = await new PendingDestinationCleanupStore(_paths, _settingsStore)
+                .ReconcileAsync(manager.RemoveManagedRule);
+            _cleanupError = failures.Count == 0 ? null : string.Join(Environment.NewLine,
+                failures.Select(failure => $"{failure.Destination}: {failure.Error}"));
+        }
+        catch (Exception exception)
+        {
+            _cleanupError = exception.Message;
+        }
+        finally
+        {
+            _cleanupRunning = false;
+        }
+
+        UpdateCleanupStatus();
+        return _cleanupError;
+    }
+
+    private void UpdateCleanupStatus()
+    {
+        CleanupStatusText.Visibility = _cleanupError is null ? Visibility.Collapsed : Visibility.Visible;
+        CleanupStatusText.Text = _cleanupError is null ? string.Empty : Format("PendingAccessCleanupFailed", _cleanupError);
+    }
 
     private async Task RefreshTrustAsync()
     {
@@ -416,6 +466,7 @@ public partial class MainWindow : Window
 
     private async Task RefreshStatusAsync()
     {
+        _ = await ReconcileDestinationCleanupAsync();
         var status = await TryGetStatusAsync();
         _serviceStatus = status;
         UpdateActionButtons();
