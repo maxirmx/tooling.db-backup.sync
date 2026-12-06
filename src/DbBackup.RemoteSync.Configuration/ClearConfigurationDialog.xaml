@@ -1,0 +1,20 @@
+<!--
+  Copyright (C) 2026 Maxim [maxirmx] Samsonov (www.sw.consulting)
+  All rights reserved.
+-->
+
+<Window x:Class="DbBackup.RemoteSync.Configuration.ClearConfigurationDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="{DynamicResource ClearConfigurationTitle}" Width="440" SizeToContent="Height"
+        ResizeMode="NoResize" ShowInTaskbar="False" WindowStartupLocation="CenterOwner"
+        FocusManager.FocusedElement="{Binding ElementName=CancelButton}">
+  <StackPanel Margin="18">
+    <TextBlock Text="{DynamicResource ClearConfigurationPrompt}" TextWrapping="Wrap" />
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+      <Button x:Name="CancelButton" Content="{DynamicResource Cancel}" IsCancel="True" IsDefault="True"
+              Padding="14,5" Margin="0,0,8,0" />
+      <Button Content="{DynamicResource ClearConfigurationConfirm}" Click="Clear_Click" Padding="14,5" />
+    </StackPanel>
+  </StackPanel>
+</Window>

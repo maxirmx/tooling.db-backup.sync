@@ -1,6 +1,8 @@
 ﻿// Copyright (C) 2026 Maxim [maxirmx] Samsonov (www.sw.consulting)
 // All rights reserved.
 
+using System.Text.Json;
+
 namespace DbBackup.RemoteSync.Core.Tests;
 
 public sealed class ConfigurationValidatorTests
@@ -13,7 +15,17 @@ public sealed class ConfigurationValidatorTests
         Assert.That(issues, Is.Empty);
     }
 
+    [Test]
+    public void ExistingScheduleWithoutAnEnabledFlagKeepsItsDailyTime()
+    {
+        var schedule = JsonSerializer.Deserialize<ScheduleSettings>("""{"dailyLocalTime":"03:45"}""");
+
+        Assert.That(schedule?.Enabled, Is.True);
+        Assert.That(schedule?.GetTime(), Is.EqualTo(new TimeOnly(3, 45)));
+    }
+
     [TestCase(@"\\server\share")]
+    [TestCase("//server/share/backups")]
     [TestCase(@"C:\")]
     [TestCase("relative")]
     public void InvalidDestinationIsRejected(string path)

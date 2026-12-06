@@ -33,7 +33,21 @@ jobs:
         run: |
           $msi = Get-ChildItem ./artifacts/package -Recurse -Filter '*-en-US.msi' | Select-Object -First 1
           if ($null -eq $msi) { throw 'English MSI was not produced.' }
-          ./eng/smoke-installer.ps1 -MsiPath $msi.FullName
+          ./eng/smoke-installer.ps1 -MsiPath $msi.FullName -LogDirectory ./artifacts/smoke-logs
+      - name: Smoke-test configured MSI uninstall rollback
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem ./artifacts/package -Recurse -Filter '*-en-US.msi' | Select-Object -First 1
+          if ($null -eq $msi) { throw 'English MSI was not produced.' }
+          ./eng/smoke-installer.ps1 -MsiPath $msi.FullName -VerifyAclRollback -LogDirectory ./artifacts/smoke-logs
+
+      - name: Upload MSI smoke logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: MSI-smoke-logs
+          path: artifacts/smoke-logs/*.log
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v7
         with:

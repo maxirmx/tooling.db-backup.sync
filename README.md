@@ -22,8 +22,8 @@ Supported systems are Windows 10 22H2, Windows 11, and Windows Server 2019 or ne
 ## Installation and configuration
 
 1. Install the `en-US` or `ru-RU` MSI as an administrator. The unsigned package may produce a Windows SmartScreen warning; verify its published SHA-256 checksum before continuing.
-2. Open **Configure DB Backup Remote Sync** from the Start menu and approve the UAC prompt.
-3. Enter the remote host, SSH port, username, password, absolute remote folder, local destination, daily local time, and recursive-mode preference.
+2. Open **DB Backup Remote Sync → Configuration** from the Start menu and approve the UAC prompt.
+3. Enter the remote host, SSH port, username, password, absolute remote folder, and local destination. Select **Include subfolders** next to **Remote folder** if needed. Keep **Manual only** or select **Daily** and enter a local time.
 4. Select **Test configuration**. Check the displayed SHA-256 host-key fingerprint against a trusted source before accepting it. The key is stored only after authentication and remote-folder listing succeed.
 5. Select **Save configuration**. The utility creates the destination, grants the service identity access, protects the password, and reloads the running service. Select **Run now** when you want to start the first synchronization.
 
@@ -46,7 +46,10 @@ The configuration utility is single-instance. Launching it again activates the e
 The service runs once per local calendar date while it remains active through the configured time. Starting or restarting it after that time skips the missed slot instead of beginning a download immediately; the next automatic run is scheduled for the following day. Failures are retried after 5, 15, and 30 minutes.
 
 **Run now** is serialized with scheduled work. A successful manual run after the daily due time satisfies that day's scheduled slot.
+With **Manual only**, each **Run now** request starts one synchronization. There are no scheduled runs or automatic retries.
 Use **Stop** to cancel the active synchronization without stopping the Windows service. The incomplete partial file is removed; completed downloads remain in place.
+
+While the service is running and idle, select **Clear configuration…** to remove the saved connection, destination, password, trusted host key, and scheduler state. The app remains installed and downloaded files are kept.
 
 ## Security
 
@@ -57,7 +60,7 @@ Use **Stop** to cancel the active synchronization without stopping the Windows s
 - The destination must be a local directory with Windows ACL support. UNC paths and drive roots are rejected.
 - Logs can contain host names, usernames, paths, and SSH diagnostic text, but the application sanitizes the configured password.
 
-Operational data is stored in `C:\ProgramData\DB Backup Remote Sync`. A major upgrade preserves it. Full MSI uninstall permanently removes the configuration, encrypted credential, host trust, scheduler state, and the service-managed destination ACL. Downloaded files remain untouched.
+Operational data is stored in `C:\ProgramData\DB Backup Remote Sync`. A major upgrade preserves it. To uninstall, select **DB Backup Remote Sync → Uninstall** from the Start menu. Uninstalling removes the configuration, encrypted credential, host trust, scheduler state, and the service-managed destination ACL. Downloaded files remain intact.
 
 ## Status and troubleshooting
 
@@ -114,8 +117,8 @@ Tags in `vMAJOR.MINOR.PATCH` form build and publish the unsigned localized MSIs 
 ## Установка и настройка
 
 1. Установите пакет MSI `ru-RU` или `en-US` от имени администратора. Пакет не подписан, поэтому Windows SmartScreen может вывести предупреждение; перед запуском проверьте опубликованную контрольную сумму SHA-256.
-2. Откройте **Настройка DB Backup Remote Sync** в меню «Пуск» и подтвердите запрос UAC.
-3. Укажите сервер, порт SSH, имя пользователя, пароль, абсолютный удалённый каталог, локальный каталог, ежедневное местное время и режим вложенных каталогов.
+2. Откройте **DB Backup Remote Sync → Configuration** в меню «Пуск» и подтвердите запрос UAC.
+3. Укажите сервер, порт SSH, имя пользователя, пароль, абсолютный удалённый каталог и локальный каталог. При необходимости установите флажок **Включать вложенные каталоги** рядом с полем удалённого каталога. Оставьте режим **Только вручную** или выберите **Ежедневно** и задайте местное время.
 4. Нажмите **Проверить конфигурацию**. До подтверждения сверьте показанный отпечаток ключа сервера SHA-256 с доверенным источником. Ключ сохраняется только после успешной аутентификации и чтения удалённого каталога.
 5. Нажмите **Сохранить конфигурацию**. Утилита создаст каталог назначения, предоставит доступ учётной записи службы, защитит пароль и перезагрузит конфигурацию работающей службы. Для первой синхронизации нажмите **Запустить сейчас**.
 
@@ -138,7 +141,10 @@ Tags in `vMAJOR.MINOR.PATCH` form build and publish the unsigned localized MSIs 
 Служба запускает синхронизацию один раз за местную календарную дату, если она работает в заданное время. При запуске или перезапуске после этого времени пропущенный запуск не начинается автоматически; следующий автоматический запуск назначается на следующий день. После ошибки выполняются повторные попытки через 5, 15 и 30 минут.
 
 Команда **Запустить сейчас** не выполняется параллельно с другим запуском. Успешный ручной запуск после заданного времени закрывает плановый запуск текущего дня.
+В режиме **Только вручную** каждое нажатие кнопки **Запустить сейчас** запускает одну синхронизацию. Запуски по расписанию и автоматические повторы не выполняются.
 Кнопка **Остановить** отменяет активную синхронизацию, не останавливая службу Windows. Незавершённый временный файл удаляется; завершённые загрузки сохраняются.
+
+Когда служба работает в режиме ожидания, нажмите **Очистить конфигурацию…**, чтобы удалить сохранённые параметры подключения и папки назначения, пароль, доверенный ключ и состояние расписания. Приложение и загруженные файлы сохранятся.
 
 ## Безопасность
 
@@ -149,7 +155,7 @@ Tags in `vMAJOR.MINOR.PATCH` form build and publish the unsigned localized MSIs 
 - Каталог назначения должен быть локальным и поддерживать ACL Windows. Пути UNC и корни дисков запрещены.
 - Журнал может содержать серверы, пользователей, пути и диагностику SSH, но настроенный пароль удаляется из сообщений.
 
-Рабочие данные находятся в `C:\ProgramData\DB Backup Remote Sync`. Обновление версии сохраняет их. Полное удаление MSI безвозвратно удаляет конфигурацию, зашифрованный пароль, доверенный ключ, состояние расписания и созданное программой правило ACL каталога назначения. Загруженные файлы не удаляются.
+Рабочие данные находятся в `C:\ProgramData\DB Backup Remote Sync`. Обновление версии сохраняет их. Чтобы удалить приложение, выберите **DB Backup Remote Sync → Uninstall** в меню «Пуск». При удалении будут очищены конфигурация, зашифрованный пароль, доверенный ключ, состояние расписания и созданное программой правило ACL каталога назначения. Загруженные файлы сохранятся.
 
 ## Состояние и диагностика
 

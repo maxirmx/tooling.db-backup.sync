@@ -97,11 +97,16 @@
       <Directory Id="ApplicationProgramsFolder" Name="DB Backup Remote Sync">
         <Component Id="ConfigurationShortcutComponent" Guid="AECE4B88-63D5-45FA-9448-B93970040422">
           <Shortcut Id="ConfigurationShortcut"
-                    Name="!(loc.ConfigurationShortcut)"
+                    Name="Configuration"
                     Description="!(loc.ConfigurationShortcutDescription)"
                     Target="[INSTALLFOLDER]DbBackup.RemoteSync.Configuration.exe"
                     WorkingDirectory="INSTALLFOLDER"
                     Icon="ProductIcon.ico"
+                    Advertise="no" />
+          <Shortcut Id="UninstallShortcut"
+                    Name="Uninstall"
+                    Target="[System64Folder]msiexec.exe"
+                    Arguments="/x [ProductCode]"
                     Advertise="no" />
           <RemoveFolder Id="RemoveProgramsFolder" On="uninstall" />
           <RegistryValue Root="HKCU"
@@ -146,7 +151,7 @@
                   ExeCommand="--uninstall-cleanup"
                   Execute="deferred"
                   Impersonate="no"
-                  Return="ignore" />
+                  Return="check" />
     <InstallExecuteSequence>
       <Custom Action="CleanupManagedDestinationAcl"
               After="StopServices"

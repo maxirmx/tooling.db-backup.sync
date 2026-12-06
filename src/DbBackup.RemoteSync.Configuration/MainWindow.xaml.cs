@@ -21,10 +21,13 @@ public partial class MainWindow : Window
     private readonly IRemoteFileClientFactory _remoteFactory = new SftpRemoteFileClientFactory();
     private readonly DispatcherTimer _statusTimer;
     private string _culture;
-    private RemoteSyncSettings? _loadedSettings;
     private TrustedHostKey? _pendingTrust;
-    private bool _credentialExists;
+    private ServiceStatus? _serviceStatus;
     private bool _initializing = true;
+    private bool _busy;
+    private bool _stopRequestPending;
+    private bool _cleanupRunning;
+    private string? _cleanupError;
 
     public MainWindow(string culture)
     {
@@ -41,24 +44,15 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs eventArgs)
     {
+        PopulateSettingsFields(null);
         try
         {
-            _loadedSettings = await _settingsStore.LoadAsync();
-            var settings = _loadedSettings ?? new RemoteSyncSettings { UiCulture = _culture };
-            HostText.Text = settings.Connection.Host;
-            PortText.Text = settings.Connection.Port.ToString(CultureInfo.InvariantCulture);
-            UsernameText.Text = settings.Connection.Username;
-            RemoteFolderText.Text = settings.Connection.RemoteFolder;
-            LocalFolderText.Text = settings.Destination.LocalFolder;
-            RecursiveCheck.IsChecked = settings.Destination.Recursive;
-            DailyTimeText.Text = settings.Schedule.DailyLocalTime;
-            _culture = settings.UiCulture;
+            var settings = await _settingsStore.LoadAsync();
+            PopulateSettingsFields(settings);
+            _culture = settings?.UiCulture ?? _culture;
             LanguageCombo.SelectedIndex = _culture == "ru" ? 1 : 0;
             Localization.Apply(Application.Current, _culture);
-            _credentialExists = _credentialStore.Exists;
             await RefreshTrustAsync();
-            await RefreshStatusAsync();
-            _statusTimer.Start();
         }
         catch (Exception exception)
         {
@@ -68,6 +62,24 @@ public partial class MainWindow : Window
         {
             _initializing = false;
         }
+
+        await RefreshStatusAsync();
+        _statusTimer.Start();
+    }
+
+    private void PopulateSettingsFields(RemoteSyncSettings? settings)
+    {
+        settings ??= new RemoteSyncSettings { Schedule = new() { Enabled = false } };
+        HostText.Text = settings.Connection.Host;
+        PortText.Text = settings.Connection.Port.ToString(CultureInfo.InvariantCulture);
+        UsernameText.Text = settings.Connection.Username;
+        PasswordInput.Clear();
+        RemoteFolderText.Text = settings.Connection.RemoteFolder;
+        LocalFolderText.Text = settings.Destination.LocalFolder;
+        RecursiveCheck.IsChecked = settings.Destination.Recursive;
+        DailyScheduleRadio.IsChecked = settings.Schedule.Enabled;
+        ManualScheduleRadio.IsChecked = !settings.Schedule.Enabled;
+        DailyTimeText.Text = settings.Schedule.DailyLocalTime;
     }
 
     private void Browse_Click(object sender, RoutedEventArgs eventArgs)
@@ -182,10 +194,42 @@ public partial class MainWindow : Window
     private async void Save_Click(object sender, RoutedEventArgs eventArgs) =>
         await RunUiOperationAsync(SaveAsync);
 
+    private async void Clear_Click(object sender, RoutedEventArgs eventArgs) =>
+        await RunUiOperationAsync(ClearConfigurationAsync);
+
+    private async Task ClearConfigurationAsync()
+    {
+        var dialog = new ClearConfigurationDialog { Owner = this };
+        if (dialog.ShowDialog() != true)
+        {
+            return;
+        }
+
+        var response = await _controlClient.SendAsync(ControlCommand.ClearConfiguration, TimeSpan.FromSeconds(5));
+        if (!response.Accepted)
+        {
+            var error = Application.Current.TryFindResource(response.Code) as string ?? response.Error ?? response.Code;
+            throw new InvalidOperationException(Format("CommandRejected", error));
+        }
+
+        _pendingTrust = null;
+        PopulateSettingsFields(null);
+
+        var cleanupError = await ReconcileDestinationCleanupAsync();
+        if (cleanupError is not null)
+        {
+            MessageBox.Show(this, Format("PendingAccessCleanupFailed", cleanupError),
+                ProductConstants.ProductName, MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
+        await RefreshTrustAsync();
+        await RefreshStatusAsync();
+    }
+
     private async Task SaveAsync()
     {
         var currentStatus = await TryGetStatusAsync();
-        if (currentStatus?.IsRunning == true)
+        if (currentStatus is { IsRunning: true } or { RunQueued: true })
         {
             MessageBox.Show(this, L("BusySave"), ProductConstants.ProductName, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
@@ -193,28 +237,7 @@ public partial class MainWindow : Window
 
         var settings = BuildSettings();
         EnsureValid(settings);
-        var trust = _pendingTrust ?? await _trustStore.LoadAsync();
-        if (trust is null || !trust.MatchesEndpoint(settings.Connection))
-        {
-            throw new InvalidOperationException(L("TrustRequired"));
-        }
-
-        if (!_credentialExists && string.IsNullOrEmpty(PasswordInput.Password))
-        {
-            throw new InvalidOperationException(L("PasswordRequired"));
-        }
-
-        var oldFolder = _loadedSettings?.Destination.LocalFolder;
-        var accessManager = new ServiceDirectoryAccessManager();
-        accessManager.GrantModify(settings.Destination.LocalFolder);
-        if (!string.IsNullOrEmpty(PasswordInput.Password))
-        {
-            await _credentialStore.SaveAsync(PasswordInput.Password);
-            _credentialExists = true;
-        }
-
-        await _trustStore.SaveAsync(trust);
-        await _settingsStore.SaveAsync(settings);
+        await PersistSettingsAsync(settings, PasswordInput.Password);
         string? serviceNotificationError = null;
         try
         {
@@ -231,16 +254,10 @@ public partial class MainWindow : Window
             serviceNotificationError = exception.Message;
         }
 
-        if (!string.IsNullOrWhiteSpace(oldFolder) &&
-            !string.Equals(oldFolder, settings.Destination.LocalFolder, StringComparison.OrdinalIgnoreCase))
-        {
-            accessManager.RemoveManagedRule(oldFolder);
-        }
-
-        _loadedSettings = settings;
+        var cleanupError = await ReconcileDestinationCleanupAsync();
         _pendingTrust = null;
         PasswordInput.Clear();
-        if (serviceNotificationError is null)
+        if (serviceNotificationError is null && cleanupError is null)
         {
             MessageBox.Show(
                 this,
@@ -251,15 +268,61 @@ public partial class MainWindow : Window
         }
         else
         {
+            var message = serviceNotificationError is null
+                ? L("Saved")
+                : Format("SavedServiceNotificationFailed", serviceNotificationError);
+            if (cleanupError is not null)
+            {
+                message += Environment.NewLine + Format("PendingAccessCleanupFailed", cleanupError);
+            }
+
             MessageBox.Show(
                 this,
-                Format("SavedServiceNotificationFailed", serviceNotificationError),
+                message,
                 ProductConstants.ProductName,
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
         }
 
         await RefreshStatusAsync();
+    }
+
+    private async Task PersistSettingsAsync(RemoteSyncSettings settings, string password)
+    {
+        using var writeLock = _settingsStore.TryAcquireWriteLock()
+            ?? throw new InvalidOperationException(L("ConfigurationEditInProgress"));
+        var trust = _pendingTrust ?? await _trustStore.LoadAsync();
+        if (trust is null || !trust.MatchesEndpoint(settings.Connection))
+        {
+            throw new InvalidOperationException(L("TrustRequired"));
+        }
+
+        if (!_credentialStore.Exists && string.IsNullOrEmpty(password))
+        {
+            throw new InvalidOperationException(L("PasswordRequired"));
+        }
+
+        var oldFolder = await _settingsStore.LoadDestinationPathAsync();
+        var pendingCleanup = new PendingDestinationCleanupStore(_paths, _settingsStore);
+        var accessManager = new ServiceDirectoryAccessManager();
+        await accessManager.GrantModifyAsync(settings.Destination.LocalFolder,
+            () => pendingCleanup.EnqueueAsync(settings.Destination.LocalFolder));
+        if (!string.IsNullOrEmpty(password))
+        {
+            await _credentialStore.SaveAsync(password);
+        }
+
+        await _trustStore.SaveAsync(trust);
+        if (oldFolder is not null &&
+            !string.Equals(
+                oldFolder,
+                SettingsStore.NormalizeDestinationPath(settings.Destination.LocalFolder),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            await pendingCleanup.EnqueueAsync(oldFolder);
+        }
+
+        await _settingsStore.SaveAsync(settings);
     }
 
     private async void Refresh_Click(object sender, RoutedEventArgs eventArgs) => await RefreshStatusAsync();
@@ -281,7 +344,14 @@ public partial class MainWindow : Window
 
     private async void Stop_Click(object sender, RoutedEventArgs eventArgs)
     {
-        await RunUiOperationAsync(async () =>
+        if (_stopRequestPending)
+        {
+            return;
+        }
+
+        _stopRequestPending = true;
+        UpdateActionButtons();
+        try
         {
             var response = await _controlClient.SendAsync(ControlCommand.CancelRun, TimeSpan.FromSeconds(3));
             if (!response.Accepted)
@@ -291,7 +361,16 @@ public partial class MainWindow : Window
 
             MessageBox.Show(this, L("StopQueued"), ProductConstants.ProductName, MessageBoxButton.OK, MessageBoxImage.Information);
             await RefreshStatusAsync();
-        });
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception);
+        }
+        finally
+        {
+            _stopRequestPending = false;
+            UpdateActionButtons();
+        }
     }
 
     private void OpenLogs_Click(object sender, RoutedEventArgs eventArgs)
@@ -328,9 +407,58 @@ public partial class MainWindow : Window
 
         _culture = string.Equals(item.Tag as string, "ru", StringComparison.Ordinal) ? "ru" : "en";
         Localization.Apply(Application.Current, _culture);
+        UpdateCleanupStatus();
     }
 
     private async void StatusTimer_Tick(object? sender, EventArgs eventArgs) => await RefreshStatusAsync();
+
+    private async Task<string?> ReconcileDestinationCleanupAsync()
+    {
+        if (_cleanupRunning)
+        {
+            return _cleanupError;
+        }
+
+        if (!File.Exists(_paths.PendingDestinationCleanupFile))
+        {
+            _cleanupError = null;
+            UpdateCleanupStatus();
+            return null;
+        }
+
+        _cleanupRunning = true;
+        try
+        {
+            using var writeLock = _settingsStore.TryAcquireWriteLock();
+            if (writeLock is null)
+            {
+                return _cleanupError;
+            }
+
+            var manager = new ServiceDirectoryAccessManager();
+            var failures = await new PendingDestinationCleanupStore(_paths, _settingsStore)
+                .ReconcileAsync(manager.RemoveManagedRule);
+            _cleanupError = failures.Count == 0 ? null : string.Join(Environment.NewLine,
+                failures.Select(failure => $"{failure.Destination}: {failure.Error}"));
+        }
+        catch (Exception exception)
+        {
+            _cleanupError = exception.Message;
+        }
+        finally
+        {
+            _cleanupRunning = false;
+        }
+
+        UpdateCleanupStatus();
+        return _cleanupError;
+    }
+
+    private void UpdateCleanupStatus()
+    {
+        CleanupStatusText.Visibility = _cleanupError is null ? Visibility.Collapsed : Visibility.Visible;
+        CleanupStatusText.Text = _cleanupError is null ? string.Empty : Format("PendingAccessCleanupFailed", _cleanupError);
+    }
 
     private async Task RefreshTrustAsync()
     {
@@ -355,24 +483,26 @@ public partial class MainWindow : Window
 
     private async Task RefreshStatusAsync()
     {
+        _ = await ReconcileDestinationCleanupAsync();
         var status = await TryGetStatusAsync();
+        _serviceStatus = status;
+        UpdateActionButtons();
         if (status is null)
         {
             ServiceStatusText.Text = L("ServiceUnavailable");
             DownloadProgressBar.Visibility = Visibility.Collapsed;
-            RunButton.IsEnabled = false;
-            StopButton.IsEnabled = false;
             return;
         }
 
-        RunButton.IsEnabled = status.ConfigurationValid && !status.IsRunning;
-        StopButton.IsEnabled = status.IsRunning && !status.CancellationRequested;
         var lines = new List<string>
         {
             status.ConfigurationValid
                 ? L("ConfigurationValid")
-                : Format("ConfigurationInvalid", LocalizeCode(status.ConfigurationError ?? "Unknown")),
-            status.IsRunning ? Format("Running", status.ActiveReason ?? string.Empty) : L("Idle"),
+                : status.ConfigurationError == "MissingSettings"
+                    ? L("NoConfigurationSaved")
+                    : Format("ConfigurationInvalid", LocalizeCode(status.ConfigurationError ?? "Unknown")),
+            status.IsRunning ? Format("Running", status.ActiveReason ?? string.Empty)
+                : L(status.RunQueued ? "RunQueued" : "Idle"),
         };
         if (status.CancellationRequested)
         {
@@ -416,6 +546,10 @@ public partial class MainWindow : Window
         {
             lines.Add(Format("NextAttempt", next.ToLocalTime().ToString("G", CultureInfo.CurrentCulture)));
         }
+        else if (status.ConfigurationValid && !status.IsRunning && !status.ScheduleEnabled)
+        {
+            lines.Add(L("NoScheduledRuns"));
+        }
         if (status.RetryNumber > 0)
         {
             lines.Add(Format("RetryNumber", status.RetryNumber));
@@ -457,7 +591,11 @@ public partial class MainWindow : Window
             LocalFolder = LocalFolderText.Text,
             Recursive = RecursiveCheck.IsChecked == true,
         },
-        Schedule = new ScheduleSettings { DailyLocalTime = DailyTimeText.Text.Trim() },
+        Schedule = new ScheduleSettings
+        {
+            Enabled = DailyScheduleRadio.IsChecked == true,
+            DailyLocalTime = DailyTimeText.Text.Trim(),
+        },
         UiCulture = _culture,
     };
 
@@ -479,7 +617,7 @@ public partial class MainWindow : Window
             return PasswordInput.Password;
         }
 
-        if (_credentialExists)
+        if (_credentialStore.Exists)
         {
             return await _credentialStore.LoadAsync();
         }
@@ -489,6 +627,11 @@ public partial class MainWindow : Window
 
     private async Task RunUiOperationAsync(Func<Task> operation)
     {
+        if (_busy)
+        {
+            return;
+        }
+
         SetBusy(true);
         try
         {
@@ -506,9 +649,19 @@ public partial class MainWindow : Window
 
     private void SetBusy(bool busy)
     {
+        _busy = busy;
         TestButton.IsEnabled = !busy;
         SaveButton.IsEnabled = !busy;
         RefreshButton.IsEnabled = !busy;
+        UpdateActionButtons();
+    }
+
+    private void UpdateActionButtons()
+    {
+        var idle = _serviceStatus is { IsRunning: false, RunQueued: false };
+        ClearButton.IsEnabled = !_busy && idle;
+        RunButton.IsEnabled = !_busy && idle && _serviceStatus?.ConfigurationValid == true;
+        StopButton.IsEnabled = !_stopRequestPending && _serviceStatus is { IsRunning: true, CancellationRequested: false };
     }
 
     private void ShowError(Exception exception) =>

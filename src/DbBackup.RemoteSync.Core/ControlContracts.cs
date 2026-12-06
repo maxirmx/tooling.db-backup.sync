@@ -14,6 +14,7 @@ public enum ControlCommand
     ReloadAndRunNow,
     RunNow,
     CancelRun,
+    ClearConfiguration,
 }
 
 public sealed record ControlRequest(
@@ -23,6 +24,8 @@ public sealed record ControlRequest(
 public sealed record ServiceStatus
 {
     public bool ConfigurationValid { get; init; }
+    public bool ScheduleEnabled { get; init; } = true;
+    public bool RunQueued { get; init; }
     public bool IsRunning { get; init; }
     public bool CancellationRequested { get; init; }
     public string? ConfigurationError { get; init; }
@@ -46,7 +49,8 @@ public sealed record ControlResponse(
     bool Accepted,
     string Code,
     ServiceStatus? Status = null,
-    string? Error = null);
+    string? Error = null,
+    string? ClearedDestination = null);
 
 public sealed class ServiceControlClient
 {

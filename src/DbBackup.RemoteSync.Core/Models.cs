@@ -49,6 +49,9 @@ public sealed record DestinationSettings
 
 public sealed record ScheduleSettings
 {
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; init; } = true;
+
     [JsonPropertyName("dailyLocalTime")]
     public string DailyLocalTime { get; init; } = "02:00";
 

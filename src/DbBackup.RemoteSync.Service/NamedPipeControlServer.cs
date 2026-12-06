@@ -84,6 +84,8 @@ public sealed class NamedPipeControlServer(
                     ControlCommand.ReloadAndRunNow => control.RequestReloadAndRunNow(),
                     ControlCommand.RunNow => control.RequestRunNow(),
                     ControlCommand.CancelRun => control.RequestCancel(),
+                    ControlCommand.ClearConfiguration => await control.RequestClearConfigurationAsync(cancellationToken)
+                        .ConfigureAwait(false),
                     _ => new ControlResponse(
                         ProductConstants.ControlProtocolVersion,
                         false,
