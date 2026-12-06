@@ -62,6 +62,21 @@ function Invoke-Msi([string] $Operation, [string] $LogPath) {
     }
 }
 
+function Get-DestinationDacl([string] $Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $sddl = $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+    $dacl = [Security.AccessControl.RawSecurityDescriptor]::new($sddl).DiscretionaryAcl
+    $bytes = [byte[]]::new($dacl.BinaryLength)
+    $dacl.GetBinaryForm($bytes, 0)
+    # Windows can refresh auto-inheritance flags when writing a DACL. Compare the ACEs
+    # in order and check protection separately so permission changes still fail the test.
+    return @{
+        Aces = [Convert]::ToBase64String($bytes)
+        Protected = $acl.AreAccessRulesProtected
+        Sddl = $sddl
+    }
+}
+
 try {
     Write-Host "Installing MSI for smoke test. Verify ACL rollback: $VerifyAclRollback."
     $installExitCode = Invoke-Msi '/i' $installLog
@@ -98,7 +113,7 @@ try {
         $destination = Join-Path ([System.IO.Path]::GetTempPath()) "DbBackupRemoteSync-acl-$([guid]::NewGuid().ToString('N'))"
         $directory = New-Item -ItemType Directory -Path $destination
         $acl = Get-Acl -LiteralPath $directory.FullName
-        $originalAcl = $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+        $originalAcl = Get-DestinationDacl $destination
         $serviceSid = [Security.Principal.NTAccount]::new($service.StartName).Translate([Security.Principal.SecurityIdentifier])
         $rule = [Security.AccessControl.FileSystemAccessRule]::new(
             $serviceSid,
@@ -108,8 +123,8 @@ try {
             [Security.AccessControl.AccessControlType]::Allow)
         $acl.AddAccessRule($rule)
         Set-Acl -LiteralPath $destination -AclObject $acl
-        $grantedAcl = (Get-Acl -LiteralPath $destination).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
-        if ($grantedAcl -eq $originalAcl) { throw 'The managed service ACE was not added to the test destination.' }
+        $grantedAcl = Get-DestinationDacl $destination
+        if ($grantedAcl.Aces -ceq $originalAcl.Aces) { throw 'The managed service ACE was not added to the test destination.' }
 
         $backup = Join-Path $destination 'backup.sql'
         [IO.File]::WriteAllText($backup, 'test backup')
@@ -149,7 +164,7 @@ try {
             (Test-Path -LiteralPath $journal -PathType Leaf) -and (Get-FileHash -LiteralPath $journal).Hash -eq $journalHash
         if ($attempt -ne 1603 -or -not (Get-Service -Name 'DbBackupRemoteSync' -ErrorAction SilentlyContinue) -or
             -not $cleanupFailed -or -not $dataPreserved -or
-            (Get-Acl -LiteralPath $destination).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ne $grantedAcl) {
+            (Get-DestinationDacl $destination).Sddl -cne $grantedAcl.Sddl) {
             throw "Failed uninstall did not preserve the service, active ACL, settings and journal. Exit code: $attempt. Log: $rollbackLog"
         }
     }
@@ -178,10 +193,18 @@ finally {
             throw 'The Start menu folder remains after uninstall.'
         }
         if ($configured) {
-            $afterAcl = (Get-Acl -LiteralPath $destination).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
-            if ($afterAcl -ne $originalAcl -or -not (Test-Path -LiteralPath $backup -PathType Leaf) -or
-                (Get-FileHash -LiteralPath $backup).Hash -ne $backupHash) {
-                throw 'Uninstall retry failed to restore the original destination ACL or preserve the test backup.'
+            if (-not (Test-Path -LiteralPath $backup -PathType Leaf)) {
+                throw 'The test backup is missing after the uninstall retry.'
+            }
+            if ((Get-FileHash -LiteralPath $backup).Hash -ne $backupHash) {
+                throw 'The test backup changed during the uninstall retry.'
+            }
+            $afterAcl = Get-DestinationDacl $destination
+            if ($afterAcl.Aces -cne $originalAcl.Aces -or $afterAcl.Protected -ne $originalAcl.Protected) {
+                throw "Uninstall retry did not restore the original destination ACL. Original: $($originalAcl.Sddl). After granting the service rule: $($grantedAcl.Sddl). After retry: $($afterAcl.Sddl)."
+            }
+            if ($afterAcl.Sddl -cne $originalAcl.Sddl) {
+                Write-Host "Destination ACEs and inheritance protection restored. DACL flags before: $($originalAcl.Sddl). After retry: $($afterAcl.Sddl)."
             }
             [IO.File]::Delete($backup)
             [IO.Directory]::Delete($destination)
