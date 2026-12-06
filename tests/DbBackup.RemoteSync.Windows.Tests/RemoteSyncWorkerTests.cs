@@ -226,8 +226,7 @@ public sealed class RemoteSyncWorkerTests : IDisposable
         var credentialStore = CreateCredentialStore(paths);
         var settings = CreateSettings();
         var destination = Directory.CreateDirectory(settings.Destination.LocalFolder);
-        var originalAcl = destination.GetAccessControl(AccessControlSections.Access)
-            .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        var originalAcl = destination.GetAccessControl(AccessControlSections.Access);
         var serviceSid = new SecurityIdentifier("S-1-5-80-348240635-1742019744-2267961197-2923289595-107149355");
         var accessManager = new ServiceDirectoryAccessManager(serviceSid);
         accessManager.GrantModify(destination.FullName);
@@ -276,9 +275,16 @@ public sealed class RemoteSyncWorkerTests : IDisposable
             Assert.That(File.Exists(paths.CredentialFile), Is.False);
             Assert.That(File.Exists(paths.StateFile), Is.False);
             await accessManager.RemoveClearedDestinationRuleAsync(settingsStore, response.ClearedDestination!, timeout.Token);
-            var clearedAcl = destination.GetAccessControl(AccessControlSections.Access)
-                .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
-            Assert.That(clearedAcl, Is.EqualTo(originalAcl));
+            var clearedAcl = destination.GetAccessControl(AccessControlSections.Access);
+            Assert.That(clearedAcl.AreAccessRulesProtected, Is.EqualTo(originalAcl.AreAccessRulesProtected));
+            Assert.That(GetDaclBytes(clearedAcl), Is.EqualTo(GetDaclBytes(originalAcl)));
+            var clearedRules = clearedAcl
+                .GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>();
+            Assert.That(clearedRules.Any(rule =>
+                rule.IdentityReference.Equals(serviceSid) &&
+                rule.AccessControlType == AccessControlType.Allow &&
+                rule.FileSystemRights.HasFlag(FileSystemRights.Modify)), Is.False);
             Assert.That(File.Exists(Path.Combine(settings.Destination.LocalFolder, "database.sql")), Is.True);
             Assert.That(File.Exists(paths.DiagnosticLogFile), Is.True);
             var repeated = await worker.RequestClearConfigurationAsync(timeout.Token);
@@ -477,6 +483,16 @@ public sealed class RemoteSyncWorkerTests : IDisposable
         {
             Directory.Delete(_root, recursive: true);
         }
+    }
+
+    private static byte[] GetDaclBytes(DirectorySecurity security)
+    {
+        var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
+        var dacl = descriptor.DiscretionaryAcl
+            ?? throw new InvalidOperationException("The destination has no discretionary ACL.");
+        var bytes = new byte[dacl.BinaryLength];
+        dacl.GetBinaryForm(bytes, 0);
+        return bytes;
     }
 
     private static RemoteSyncWorker CreateWorker(
