@@ -43,12 +43,7 @@ public sealed class PendingDestinationCleanupStore(ApplicationDataPaths paths, S
         string? current = null;
         try
         {
-            var settings = await settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
-            current = SettingsStore.NormalizeDestinationPath(settings?.Destination?.LocalFolder);
-            if (current is null && (settings is not null || File.Exists(paths.SettingsFile)))
-            {
-                throw new InvalidDataException("Cannot reconcile destination access while the current destination is invalid.");
-            }
+            current = await settingsStore.LoadDestinationPathAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (includeCurrentDestination && exception is JsonException or InvalidDataException)
         {

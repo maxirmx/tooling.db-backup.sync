@@ -168,16 +168,28 @@ public sealed class SettingsStore(ApplicationDataPaths paths)
 
     public async Task<string?> LoadDestinationPathAsync(CancellationToken cancellationToken = default)
     {
-        try
+        // Cleanup only needs the stored path. A newer settings schema may still record it
+        // in the same format, even when the settings cannot be used for synchronization.
+        var settings = await AtomicFile.ReadJsonAsync<JsonElement>(paths.SettingsFile, cancellationToken)
+            .ConfigureAwait(false);
+        if (settings.ValueKind == JsonValueKind.Undefined)
         {
-            var settings = await LoadAsync(cancellationToken).ConfigureAwait(false);
-            return NormalizeDestinationPath(settings?.Destination?.LocalFolder);
-        }
-        catch (JsonException)
-        {
-            // A malformed settings file can be replaced without a known previous destination.
             return null;
         }
+
+        if (settings.ValueKind == JsonValueKind.Object &&
+            settings.TryGetProperty("destination", out var destination) &&
+            destination.ValueKind == JsonValueKind.Object &&
+            destination.TryGetProperty("localFolder", out var folder) &&
+            folder.ValueKind == JsonValueKind.String &&
+            NormalizeDestinationPath(folder.GetString()) is { } path &&
+            !path.StartsWith(@"\\", StringComparison.Ordinal) &&
+            !string.Equals(path, Path.GetPathRoot(path), StringComparison.OrdinalIgnoreCase))
+        {
+            return path;
+        }
+
+        throw new InvalidDataException("The saved configuration does not identify a usable destination folder.");
     }
 
     public static string? NormalizeDestinationPath(string? folder)

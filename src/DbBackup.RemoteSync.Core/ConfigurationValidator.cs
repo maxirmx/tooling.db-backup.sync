@@ -66,7 +66,6 @@ public static partial class ConfigurationValidator
     private static void ValidateLocalFolder(string localFolder, List<ValidationIssue> issues)
     {
         if (string.IsNullOrWhiteSpace(localFolder) ||
-            localFolder.StartsWith(@"\\", StringComparison.Ordinal) ||
             !Path.IsPathFullyQualified(localFolder))
         {
             issues.Add(new("destination.localFolder", "InvalidLocalFolder"));
@@ -76,6 +75,12 @@ public static partial class ConfigurationValidator
         try
         {
             var fullPath = Path.GetFullPath(localFolder);
+            if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                issues.Add(new("destination.localFolder", "InvalidLocalFolder"));
+                return;
+            }
+
             var root = Path.GetPathRoot(fullPath);
             if (string.Equals(
                     fullPath.TrimEnd(Path.DirectorySeparatorChar),

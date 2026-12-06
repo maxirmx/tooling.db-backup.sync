@@ -143,16 +143,21 @@ public sealed class PendingDestinationCleanupTests : IDisposable
         }
     }
 
-    [Test]
-    public async Task UninstallIncludesCurrentDestinationWhenNoJournalExists()
+    [TestCase(ProductConstants.SettingsSchemaVersion)]
+    [TestCase(999)]
+    public async Task UninstallRecoversCurrentDestinationWithoutJournalOrSupportedSchema(int schemaVersion)
     {
         var paths = new ApplicationDataPaths(_root);
         var settings = new SettingsStore(paths);
         var destination = Path.Combine(_root, "current");
-        await settings.SaveAsync(CreateSettings(destination));
+        await AtomicFile.WriteJsonAsync(paths.SettingsFile, CreateSettings(destination) with
+        {
+            SchemaVersion = schemaVersion,
+        });
         var removed = new List<string>();
         using (settings.TryAcquireWriteLock()!)
         {
+            Assert.That(await settings.LoadDestinationPathAsync(), Is.EqualTo(destination));
             var failures = await new PendingDestinationCleanupStore(paths, settings)
                 .ReconcileAsync(removed.Add, includeCurrentDestination: true);
 

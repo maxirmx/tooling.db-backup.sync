@@ -390,17 +390,7 @@ public sealed class RemoteSyncWorker : BackgroundService, IServiceControl
             return Rejected("ConfigurationEditInProgress", "Another window is changing the configuration.");
         }
 
-        string? destination = null;
-        try
-        {
-            var settings = await _settingsStore.LoadAsync(stoppingToken).ConfigureAwait(false);
-            destination = settings?.Destination?.LocalFolder;
-        }
-        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
-        {
-            _logger.LogWarning(exception, "Could not read the previous destination while clearing configuration.");
-        }
-
+        var destination = await _settingsStore.LoadDestinationPathAsync(stoppingToken).ConfigureAwait(false);
         await new PendingDestinationCleanupStore(_paths, _settingsStore)
             .EnqueueAsync(destination, stoppingToken).ConfigureAwait(false);
 

@@ -25,6 +25,7 @@ public sealed class ConfigurationValidatorTests
     }
 
     [TestCase(@"\\server\share")]
+    [TestCase("//server/share/backups")]
     [TestCase(@"C:\")]
     [TestCase("relative")]
     public void InvalidDestinationIsRejected(string path)

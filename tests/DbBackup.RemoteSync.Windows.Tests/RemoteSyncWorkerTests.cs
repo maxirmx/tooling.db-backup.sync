@@ -198,11 +198,38 @@ public sealed class RemoteSyncWorkerTests : IDisposable
 
     [TestCase("{")]
     [TestCase("{\"schemaVersion\":999}")]
-    public async Task ClearStillSucceedsWhenSettingsCannotBeRead(string invalidSettings)
+    public async Task ClearPreservesSettingsWhenItCannotDetermineTheDestination(string invalidSettings)
     {
         var paths = new ApplicationDataPaths(_root);
         var settingsStore = new SettingsStore(paths);
         await File.WriteAllTextAsync(paths.SettingsFile, invalidSettings);
+        var credentials = CreateCredentialStore(paths);
+        await credentials.SaveAsync("secret");
+        using var worker = CreateWorker(
+            paths, settingsStore, new HostTrustStore(paths), new SchedulerStateStore(paths),
+            credentials, new FakeRemoteClient());
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await worker.RequestClearConfigurationAsync(timeout.Token);
+            Assert.That(response.Code, Is.EqualTo("ClearConfigurationFailed"), response.Error);
+            Assert.That(await File.ReadAllTextAsync(paths.SettingsFile), Is.EqualTo(invalidSettings));
+            Assert.That(credentials.Exists, Is.True);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Test]
+    public async Task ClearRecoversTheDestinationFromAnUnsupportedSettingsSchema()
+    {
+        var paths = new ApplicationDataPaths(_root);
+        var settingsStore = new SettingsStore(paths);
+        var settings = CreateSettings() with { SchemaVersion = 999 };
+        await AtomicFile.WriteJsonAsync(paths.SettingsFile, settings);
         using var worker = CreateWorker(
             paths, settingsStore, new HostTrustStore(paths), new SchedulerStateStore(paths),
             CreateCredentialStore(paths), new FakeRemoteClient());
@@ -211,7 +238,11 @@ public sealed class RemoteSyncWorkerTests : IDisposable
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var response = await worker.RequestClearConfigurationAsync(timeout.Token);
+
             Assert.That(response.Accepted, Is.True, response.Error);
+            Assert.That(response.ClearedDestination, Is.EqualTo(settings.Destination.LocalFolder));
+            var pending = await AtomicFile.ReadJsonAsync<List<string>>(paths.PendingDestinationCleanupFile);
+            Assert.That(pending, Is.EqualTo(new[] { settings.Destination.LocalFolder }));
             Assert.That(File.Exists(paths.SettingsFile), Is.False);
         }
         finally
