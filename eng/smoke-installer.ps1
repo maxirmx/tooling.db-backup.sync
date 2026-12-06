@@ -7,7 +7,9 @@
 param(
     [Parameter(Mandatory)]
     [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
-    [string] $MsiPath
+    [string] $MsiPath,
+
+    [switch] $VerifyAclRollback
 )
 
 Set-StrictMode -Version Latest
@@ -21,9 +23,26 @@ if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Adm
 
 $resolvedMsi = (Resolve-Path -LiteralPath $MsiPath).Path
 $startMenuFolder = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) 'DB Backup Remote Sync'
+$dataDirectory = Join-Path $env:ProgramData 'DB Backup Remote Sync'
+$programDirectory = Join-Path $env:ProgramFiles 'DB Backup Remote Sync'
+if ((Get-Service -Name 'DbBackupRemoteSync' -ErrorAction SilentlyContinue) -or
+    (Test-Path -LiteralPath $dataDirectory) -or (Test-Path -LiteralPath $programDirectory) -or
+    (Test-Path -LiteralPath $startMenuFolder)) {
+    throw 'The smoke test requires a clean machine without DB Backup Remote Sync or its data.'
+}
+
 $installLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-install.log'
 $uninstallLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-uninstall.log'
 $installed = $false
+$destination = $null
+$configured = $false
+
+function Invoke-Uninstall([string] $LogPath) {
+    $process = Start-Process msiexec.exe `
+        -ArgumentList @('/x', ('"{0}"' -f $resolvedMsi), '/qn', '/norestart', '/l*v', ('"{0}"' -f $LogPath)) `
+        -WindowStyle Hidden -Wait -PassThru
+    return $process.ExitCode
+}
 
 try {
     $install = Start-Process msiexec.exe `
@@ -43,10 +62,10 @@ try {
 
     $serviceRegistry = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\DbBackupRemoteSync'
     if ($serviceRegistry.DelayedAutoStart -ne 1) { throw 'Delayed automatic start was not configured.' }
-    if (-not (Test-Path -LiteralPath "$env:ProgramFiles\DB Backup Remote Sync\DbBackup.RemoteSync.Service.exe")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $programDirectory 'DbBackup.RemoteSync.Service.exe'))) {
         throw 'The service executable was not installed.'
     }
-    if (-not (Test-Path -LiteralPath "$env:ProgramFiles\DB Backup Remote Sync\DbBackup.RemoteSync.Configuration.exe")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $programDirectory 'DbBackup.RemoteSync.Configuration.exe'))) {
         throw 'The configuration executable was not installed.'
     }
 
@@ -56,25 +75,86 @@ try {
         $startMenuShortcuts.Name -notcontains 'Uninstall.lnk') {
         throw 'The Start menu folder must contain Configuration and Uninstall shortcuts.'
     }
+
+    if ($VerifyAclRollback) {
+        $destination = Join-Path ([System.IO.Path]::GetTempPath()) "DbBackupRemoteSync-acl-$([guid]::NewGuid().ToString('N'))"
+        $directory = New-Item -ItemType Directory -Path $destination
+        $acl = Get-Acl -LiteralPath $directory.FullName
+        $originalAcl = $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+        $serviceSid = [Security.Principal.NTAccount]::new($service.StartName).Translate([Security.Principal.SecurityIdentifier])
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $serviceSid,
+            [Security.AccessControl.FileSystemRights]'Modify, Synchronize',
+            [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow)
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $destination -AclObject $acl
+        $grantedAcl = (Get-Acl -LiteralPath $destination).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+        if ($grantedAcl -eq $originalAcl) { throw 'The managed service ACE was not added to the test destination.' }
+
+        $backup = Join-Path $destination 'backup.sql'
+        [IO.File]::WriteAllText($backup, 'test backup')
+        $backupHash = (Get-FileHash -LiteralPath $backup).Hash
+        $settings = Join-Path $dataDirectory 'settings.json'
+        @{ schemaVersion = 1; destination = @{ localFolder = $destination }; schedule = @{ enabled = $false } } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath $settings
+        $journal = Join-Path $dataDirectory 'pending-destination-cleanup.json'
+        Set-Content -LiteralPath $journal -Value '[]'
+        $settingsHash = (Get-FileHash -LiteralPath $settings).Hash
+        $journalHash = (Get-FileHash -LiteralPath $journal).Hash
+        $configured = $true
+
+        # Permit reading the journal, but prevent its deletion until the failed uninstall rolls back.
+        $rollbackLog = Join-Path ([System.IO.Path]::GetTempPath()) 'DbBackupRemoteSync-rollback.log'
+        $heldJournal = [IO.File]::Open($journal, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $attempt = Invoke-Uninstall $rollbackLog
+        }
+        finally {
+            $heldJournal.Dispose()
+        }
+        if ($attempt -in @(0, 3010)) {
+            $installed = $false
+            throw "MSI unexpectedly uninstalled with an undeletable cleanup journal. Log: $rollbackLog"
+        }
+        $serviceLog = Join-Path $dataDirectory 'service.log'
+        $cleanupFailed = (Test-Path -LiteralPath $serviceLog -PathType Leaf) -and
+            (Select-String -Quiet -LiteralPath $serviceLog -Pattern 'Uninstall cleanup failed\..*pending-destination-cleanup\.json')
+        $dataPreserved =
+            (Test-Path -LiteralPath $settings -PathType Leaf) -and (Get-FileHash -LiteralPath $settings).Hash -eq $settingsHash -and
+            (Test-Path -LiteralPath $journal -PathType Leaf) -and (Get-FileHash -LiteralPath $journal).Hash -eq $journalHash
+        if ($attempt -ne 1603 -or -not (Get-Service -Name 'DbBackupRemoteSync' -ErrorAction SilentlyContinue) -or
+            -not $cleanupFailed -or -not $dataPreserved -or
+            (Get-Acl -LiteralPath $destination).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ne $grantedAcl) {
+            throw "Failed uninstall did not preserve the service, active ACL, settings and journal. Exit code: $attempt. Log: $rollbackLog"
+        }
+    }
 }
 finally {
     if ($installed) {
-        $uninstall = Start-Process msiexec.exe `
-            -ArgumentList @('/x', "`"$resolvedMsi`"", '/qn', '/norestart', '/l*v', "`"$uninstallLog`"") `
-            -Wait -PassThru
-        if ($uninstall.ExitCode -notin @(0, 3010)) {
-            throw "MSI uninstall failed with exit code $($uninstall.ExitCode). Log: $uninstallLog"
+        $exitCode = Invoke-Uninstall $uninstallLog
+        if ($exitCode -notin @(0, 3010)) {
+            throw "MSI uninstall failed with exit code $exitCode. Log: $uninstallLog"
         }
         if (Get-Service -Name DbBackupRemoteSync -ErrorAction SilentlyContinue) {
             throw 'The Windows service remains after uninstall.'
         }
-        $dataDirectory = Join-Path $env:ProgramData 'DB Backup Remote Sync'
         if (Test-Path -LiteralPath $dataDirectory) {
             $remaining = @(Get-ChildItem -LiteralPath $dataDirectory -Force | ForEach-Object Name) -join ', '
             throw "The service ProgramData directory remains after uninstall. Remaining entries: [$remaining]. Log: $uninstallLog"
         }
         if (Test-Path -LiteralPath $startMenuFolder) {
             throw 'The Start menu folder remains after uninstall.'
+        }
+        if ($configured) {
+            $afterAcl = (Get-Acl -LiteralPath $destination).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+            if ($afterAcl -ne $originalAcl -or -not (Test-Path -LiteralPath $backup -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $backup).Hash -ne $backupHash) {
+                throw 'Uninstall retry failed to restore the original destination ACL or preserve the test backup.'
+            }
+            [IO.File]::Delete($backup)
+            [IO.Directory]::Delete($destination)
         }
     }
 }
